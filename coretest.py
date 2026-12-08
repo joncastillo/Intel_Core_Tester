@@ -22,18 +22,14 @@ Other commands:
   python coretest.py list                 list sessions
 
 Workloads:
-  builtin  (default) deterministic hashing, compression and big-integer maths in a child process;
-           any run whose result differs from the majority is a silent computation error.
-  cmd      your own command (for example a compiler run) via --cmd, optionally hashing --out.
-           Example from the gpu-unlock repo (Cygwin gcc; tested, about 0.9 s per run):
-             python coretest.py run --parallel-minutes 0 --rounds 100 --pcores-only --autoresume
-               --workload cmd --cwd D:\dev\projects\gpu-unlock-ada\windows\ad104-msi --out build\coretest.o
-               --cmd "C:\dev\tools\cygwin64\bin\gcc.exe -std=c11 -O2 -Wall -Wextra -Werror
-               -Wno-unused-parameter -Wno-misleading-indentation -D__KERNEL__ -DGU_UEFI_PORT
-               -DGU_ASUS_AD102_PROFILE -DGU_ASUS_RELEASE_CANARY -DGU_ENTRY_LATCHED_SS1_FULL -Icompat
-               -Ivendor/edk2/Include -Ivendor/edk2/Include/X64 -ffreestanding -fno-builtin
-               -fno-stack-protector -mno-stack-arg-probe -mno-red-zone -fshort-wchar
-               -c asus_release.c -o {out}"
+  builtin  (default) self-contained, needs nothing installed: hashing, compression, big-integer
+           and floating point maths, plus a compiler stage (Python's own parser and compiler on a
+           generated program, which is then run). Every run must give the same answer; any run
+           whose result differs from the majority is a silent computation error.
+  cmd      advanced: your own command via --cmd, for example a compiler run you know crashes.
+           {out} in the command is replaced by --out, and that file is hashed after each run:
+             python coretest.py --workload cmd --cwd C:\src --out test.o
+               --cmd "C:\full\path\to\gcc.exe -O2 -c big_file.c -o {out}"
 
 Windows only. Supports up to 64 logical processors (processor group 0).
 """
@@ -66,6 +62,7 @@ ERROR_STATUSES = ('crash', 'wrong', 'timeout', 'bsod')
 MAX_BSOD_PER_TARGET = 2
 MAX_BSOD_PER_SESSION = 3
 BUILTIN_SEED = 20261208
+BUILTIN_REV = 2  # bump when the built-in job changes, so reports only compare like with like
 
 # Approximate maximum P-core turbo ratio (favoured cores) for Intel desktop parts.
 MAX_TURBO = {
@@ -266,7 +263,50 @@ def builtin_workload(seed: int, scale: int) -> str:
         acc = (acc * 6364136223846793005 + i) & 0xFFFFFFFFFFFFFFFF
         acc ^= acc >> 29
     digest.update(acc.to_bytes(8, 'little'))
+    compiler_stage(seed, scale, digest)
     return digest.hexdigest()
+
+
+def generated_program(seed: int, functions: int) -> str:
+    """Deterministic Python source with lots of branches, loops, calls and data structures."""
+    rng, out = seed, []
+    for i in range(functions):
+        rng = (rng * 6364136223846793005 + 1442695040888963407) & 0xFFFFFFFFFFFFFFFF
+        a, b, c = rng % 97 + 3, (rng >> 8) % 89 + 5, (rng >> 16) % 7 + 2
+        out.append(
+            f"def f{i}(x, y):\n"
+            f"    acc, seen, text = {a}, {{}}, []\n"
+            f"    for k in range({c} + x % {b}):\n"
+            f"        if k % 3 == 0:\n"
+            f"            acc = (acc * {a} + k) % 1000003\n"
+            f"        elif k % 3 == 1 and acc > {b}:\n"
+            f"            acc ^= (y << (k % 7)) & 0xFFFF\n"
+            f"        else:\n"
+            f"            seen[k % {c}] = seen.get(k % {c}, 0) + acc\n"
+            f"        text.append('%x' % (acc & 0xFFF))\n"
+            f"    vals = sorted(v * {c} - k for k, v in seen.items())\n"
+            f"    return acc + sum(vals[:{c}]) + len(''.join(text))"
+            + (f" + f{i - 1}(acc % 13, x)\n" if i % 4 else "\n"))
+    return '\n'.join(out)
+
+
+def compiler_stage(seed: int, scale: int, digest) -> None:
+    """Python's own parser and compiler (branchy, pointer-heavy C, like a C compiler), then run the result."""
+    import ast
+    functions = 150 * scale
+    source = generated_program(seed, functions)
+    tree = ast.parse(source)
+    digest.update(hashlib.sha256(ast.dump(tree).encode()).digest())
+    code = compile(tree, '<coretest>', 'exec')
+    stack = [code]
+    while stack:  # bytecode of every function; no sets in the source, so this is stable across runs
+        item = stack.pop()
+        digest.update(item.co_code)
+        stack.extend(c for c in item.co_consts if hasattr(c, 'co_code'))
+    namespace: dict = {}
+    exec(code, namespace)
+    for i in range(functions):
+        digest.update(str(namespace[f'f{i}'](i * 7 + seed % 101, i)).encode())
 
 
 def run_once(config: dict, timeout: float) -> dict:
@@ -870,7 +910,7 @@ def previous_session(session_dir: Path) -> Path | None:
     """The latest finished session before this one that ran the same job, for an automatic before/after."""
     def job(state: dict) -> tuple:
         c = state['config']
-        return c['workload'], c.get('cmd'), c.get('scale')
+        return c['workload'], c.get('cmd'), c.get('scale'), c.get('builtin_rev')
     current = job(load_state(session_dir))
     earlier = [s for s in all_sessions() if s.name < session_dir.name]
     for s in reversed(earlier):
@@ -924,7 +964,7 @@ def cmd_run(args) -> None:
         return
     config = {'workload': args.workload, 'cmd': args.cmd, 'cwd': str(Path(args.cwd).resolve()) if args.cwd else None,
               'out': args.out, 'expect': args.expect, 'timeout': args.timeout, 'scale': args.scale,
-              'pcores_only': args.pcores_only}
+              'pcores_only': args.pcores_only, 'builtin_rev': BUILTIN_REV}
     check_workload(config)
     topology = cpu_topology()
     session_dir = SESSIONS_DIR / time.strftime('%Y%m%d-%H%M%S')

@@ -67,7 +67,8 @@ At the end it saves two files and prints where they are:
 After changing a BIOS setting, run `python coretest.py` again. The new report
 compares itself with your previous test automatically.
 
-No Python packages are needed beyond the standard library.
+Nothing else needs installing: the test job is built in (hashing, compression,
+maths, and Python's own compiler on a generated program, which is then run).
 
 Options, if you need them:
 
