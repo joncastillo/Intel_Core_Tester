@@ -17,6 +17,19 @@ compiles ran clean while one core at a time found a P-core failing about one
 run in nine.
 
 
+## Affected Processors
+
+The 24 desktop models Intel covers with the two-year extended warranty:
+
+| | 13th Gen | 14th Gen |
+|---|---|---|
+| Core i9 | 13900KS, 13900K, 13900KF, 13900F, 13900 | 14900KS, 14900K, 14900KF, 14900F, 14900 |
+| Core i7 | 13700K, 13700KF, 13790F, 13700F, 13700 | 14700K, 14700KF, 14790F, 14700F, 14700 |
+| Core i5 | 13600K, 13600KF | 14600K, 14600KF |
+
+Laptop chips and the other Core i5 models are not on Intel's list.
+
+
 ## Test Steps
 
 1. Run `python coretest.py run`. Save your work first; a faulty CPU can
@@ -77,8 +90,8 @@ a clean result means this job found nothing, not that the CPU is healthy.
   https://www.tomshardware.com/pc-components/cpus/intel-finds-root-cause-of-cpu-crashing-and-instability-errors-prepares-new-and-final-microcode-update
 - The Register, microcode 0x12B:
   https://www.theregister.com/2024/09/26/intel_0x12b_raptor_lake/
-- Intel, extended warranty statement:
-  https://intel.com/content/www/us/en/support/articles/000099567.html
+- Intel, warranty policy with the list of extended-warranty processors:
+  https://www.intel.com/content/www/us/en/support/articles/000024255/processors.html
 - Tom's Hardware, extended warranty details:
   https://www.tomshardware.com/pc-components/cpus/intel-releases-extended-warranty-details-for-13th-and-14th-gen-chips-list-includes-core-i5-i7-and-i9-processors
 - The Register, class action filed August 2024 in San Jose:
