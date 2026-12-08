@@ -6,7 +6,7 @@ over, and notes which cores crash, freeze or give a wrong answer.
 
 It's meant for two things: finding a BIOS setting that makes the PC stable
 again (usually slowing down or turning off the bad core), and having something
-solid to show Intel if you go for a warranty replacement.
+solid to show Intel when claiming a warranty replacement.
 
 Some of these chips wear out, mostly the i7 and i9 K models. Intel says a part
 of each core ages too fast at high voltage and heat, so over time the core
@@ -21,7 +21,7 @@ the i9-14900K this was written on, 15,000 all-core compiles went through
 without an error, but one core at a time turned up a core failing about one
 run in nine.
 
-You need Windows 10 or 11 and Python 3.9 or newer. Nothing else to install.
+Requires Windows 10 or 11 and Python 3.9 or newer. Nothing else to install.
 
 
 ## Affected Processors
@@ -39,7 +39,7 @@ Laptop chips and the other Core i5 models are not on Intel's list.
 
 ## Usage
 
-Save your work first, since a faulty CPU can blue-screen. Then run:
+Save any open work first, since a faulty CPU can blue-screen. Then run:
 
 ```
 python coretest.py
@@ -49,7 +49,7 @@ With the defaults it takes roughly an hour. If the PC crashes, log back in and
 it picks up where it left off after a minute. Running the command again also
 continues an unfinished test.
 
-When it's done you get two files, in the folder it prints:
+When it's done there are two files, in the folder it prints:
 
 - `report.txt` says what it found and what to change in the BIOS.
 - `intel-support-report.txt` is for a warranty claim. Fill in the batch (FPO)
@@ -70,25 +70,24 @@ Options:
 
 ## Test Steps
 
-1. Runs the job once to make sure it works.
-2. Records your CPU, board, BIOS, memory speed and recent blue screens, and
+1. Records the CPU, board, BIOS, memory speed and recent blue screens, and
    checks how fast the BIOS lets each core run.
-3. Runs the job on all cores at once for 10 minutes.
-4. Runs it on one core at a time, 50 rounds over every core. A core on its
+2. Runs the job on all cores at once for 10 minutes.
+3. Runs it on one core at a time, 50 rounds over every core. A core on its
    own boosts higher than when they're all busy, and that's usually where a
    worn core fails.
-5. Every run should give the same result. A run fails if it crashes, hangs,
+4. Every run should give the same result. A run fails if it crashes, hangs,
    or comes back with a different result.
-6. If the PC blue-screens, log back in and it carries on. The crash counts
+5. If the PC blue-screens, log back in and it carries on. The crash counts
    against the core it was testing. A core that causes two blue screens gets
    skipped, and three in total stops the test.
-7. A core is only flagged if it fails a lot more than the others.
-8. Writes `report.txt` (what it found and what to change in the BIOS) and
+6. A core is only flagged if it fails a lot more than the others.
+7. Writes `report.txt` (what it found and what to change in the BIOS) and
    `intel-support-report.txt` (for a warranty claim).
-9. Run it again after changing the BIOS and the report compares against the
+8. Run it again after changing the BIOS and the report compares against the
    last run.
 
-To test with a program you know crashes instead, use
+To test with a program known to crash instead, use
 `--workload cmd --cmd "<command>"` (see `python coretest.py run --help`). The
 unit tests run with `python -m unittest test_coretest`.
 
