@@ -36,8 +36,13 @@ class AnalysisTests(unittest.TestCase):
         analysis = coretest.analyze(events, TOPOLOGY)
         self.assertEqual(analysis['phases']['percore']['flagged'], ['P4'])
         advice = '\n'.join(coretest.recommendations(analysis, INFO, TOPOLOGY))
-        self.assertIn('P-Core 4 = 55 (5.5 GHz)', advice)
+        self.assertIn('set a per-core ratio limit for P-core 4 to 55 (5.5 GHz)', advice)
         self.assertIn('Per P-Core Control', advice)
+        asus_info = {**INFO, 'board': 'ASUSTeK COMPUTER INC. ROG STRIX Z790-I GAMING WIFI'}
+        asus = '\n'.join(coretest.recommendations(analysis, asus_info, TOPOLOGY))
+        self.assertIn('Performance Core4: set its Specific Ratio Limit to 55 (5.5 GHz)', asus)
+        self.assertIn('leave its Specific Voltage on Auto', asus)
+        self.assertIn('drop to about 92%', asus)
         self.assertIn('Do NOT undervolt', advice)
         self.assertIn('0x133', advice)
         self.assertIn('warranty', advice)
@@ -57,7 +62,7 @@ class AnalysisTests(unittest.TestCase):
         analysis = coretest.analyze(events, TOPOLOGY)
         advice = '\n'.join(coretest.recommendations(analysis, INFO, TOPOLOGY))
         self.assertTrue('no core stands out' in advice or 'something they share' in advice)
-        self.assertNotIn('P-Core 4 = 55', advice)
+        self.assertNotIn('P-core 4 to 55', advice)
 
     def test_clean_run_says_no_fault(self):
         events = [e for core in TOPOLOGY for e in results('percore', core['name'], 20)]

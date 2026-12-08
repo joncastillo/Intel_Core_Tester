@@ -1,4 +1,4 @@
-"""Per-core CPU stability tester for Windows, with crash-safe logging and resume.
+r"""Per-core CPU stability tester for Windows, with crash-safe logging and resume.
 
 A session runs two phases:
   1. parallel  - one pinned worker per logical processor, all at once (heat and power stress)
@@ -21,12 +21,15 @@ Workloads:
   builtin  (default) deterministic hashing, compression and big-integer maths in a child process;
            any run whose result differs from the majority is a silent computation error.
   cmd      your own command (for example a compiler run) via --cmd, optionally hashing --out.
-           Example from the gpu-unlock repo (run with --cwd windows/ad104-msi):
-             --workload cmd --cmd "gcc -std=c11 -O2 -Icompat -Ivendor/edk2/Include
-               -Ivendor/edk2/Include/X64 -D__KERNEL__ -DGU_UEFI_PORT -DGU_ASUS_AD102_PROFILE
-               -DGU_ASUS_RELEASE_CANARY -DGU_ENTRY_LATCHED_SS1_FULL -ffreestanding -fno-builtin
+           Example from the gpu-unlock repo (Cygwin gcc; tested, about 0.9 s per run):
+             python coretest.py run --parallel-minutes 0 --rounds 100 --pcores-only --autoresume
+               --workload cmd --cwd D:\dev\projects\gpu-unlock-ada\windows\ad104-msi --out build\coretest.o
+               --cmd "C:\dev\tools\cygwin64\bin\gcc.exe -std=c11 -O2 -Wall -Wextra -Werror
+               -Wno-unused-parameter -Wno-misleading-indentation -D__KERNEL__ -DGU_UEFI_PORT
+               -DGU_ASUS_AD102_PROFILE -DGU_ASUS_RELEASE_CANARY -DGU_ENTRY_LATCHED_SS1_FULL -Icompat
+               -Ivendor/edk2/Include -Ivendor/edk2/Include/X64 -ffreestanding -fno-builtin
                -fno-stack-protector -mno-stack-arg-probe -mno-red-zone -fshort-wchar
-               -c asus_release.c -o {out}" --out coretest.o
+               -c asus_release.c -o {out}"
 
 Windows only. Supports up to 64 logical processors (processor group 0).
 """
@@ -278,6 +281,8 @@ def run_once(config: dict, timeout: float) -> dict:
         argv = config['cmd'].replace('{out}', config.get('out') or '')
     try:
         proc = subprocess.run(argv, cwd=cwd, capture_output=True, timeout=timeout)
+    except OSError as exc:
+        return {'status': 'crash', 'dur': round(time.perf_counter() - started, 3), 'detail': f'could not start: {exc}'}
     except subprocess.TimeoutExpired:
         return {'status': 'timeout', 'dur': round(time.perf_counter() - started, 3), 'detail': f'no result after {timeout}s'}
     duration = round(time.perf_counter() - started, 3)
@@ -604,17 +609,28 @@ def recommendations(analysis: dict, info: dict, topology: list[dict]) -> list[st
         core = next(c for c in topology if c['name'] == name)
         cap = f'{max_ratio - 5} ({(max_ratio - 5) / 10:.1f} GHz)' if max_ratio else '5 bins (500 MHz) below its maximum'
         cap2 = f'{max_ratio - 7}' if max_ratio else '7 bins below its maximum'
+        i = core['index']
+        if 'ASUS' in (info.get('board') or '').upper():
+            step1 = (f"Cap its ratio. In Ai Tweaker, leave Performance Core Ratio on Auto (the per-core settings are "
+                     f"hidden in some other modes). Under Specific Performance Core, find Performance Core{i}: set "
+                     f"its Specific Ratio Limit to {cap} and leave its Specific Voltage on Auto (Auto lowers the "
+                     f"voltage to match the lower ratio; a manual voltage would not). Leave every other core on Auto.")
+            step3 = (f"If they still continue, disable it: Advanced > CPU Configuration > Per P-Core Control = "
+                     f"Enabled, then Performance Core{i} = Disabled.")
+        else:
+            step1 = (f"Cap its ratio: in the BIOS, set a per-core ratio limit for P-core {i} to {cap}. Leave that "
+                     'core\'s voltage on Auto and every other core on Auto.')
+            step3 = f'If they still continue, disable P-core {i} in the BIOS (often called Per P-Core Control).'
         advice.append(
             f"{name} (Windows logical CPUs {','.join(map(str, core['lps']))}) is faulty: {r['errors']} errors in "
             f"{r['runs']} single-core runs (p={r['p_value']:.1e}). Fix in order, re-testing after each step with "
             f"`coretest.py run --pcores-only --parallel-minutes 0`:\n"
-            f"     1. Cap its ratio: BIOS > Ai Tweaker > Performance Core Ratio = By Specific Core > "
-            f"P-Core {core['index']} = {cap}. Leave the other cores on Auto.\n"
+            f"     1. {step1}\n"
             f"     2. If errors continue, lower it to {cap2}.\n"
-            f"     3. If they still continue, disable it: Advanced > CPU Configuration > Per P-Core Control > "
-            f"P-Core {core['index']} = Disabled.\n"
-            f"     BIOS core numbers usually match Windows' order, but check: after the cap, this core's speed in the "
-            f"report should drop by about {5 / (max_ratio or 58) * 100:.0f}%. If a different core slows down, move the cap.")
+            f"     3. {step3}\n"
+            f"     The BIOS counts P-cores from 0 like this report, but check: after the cap, {name}'s speed in the "
+            f"report should drop to about {(max_ratio - 5) / max_ratio * 100 if max_ratio else 91:.0f}%. "
+            f"If a different core slows down instead, move the cap to that core's number.")
     for name in e_flagged:
         core = next(c for c in topology if c['name'] == name)
         advice.append(
@@ -862,6 +878,21 @@ def write_report(session_dir: Path, compare_dir: Path | None = None) -> str:
 
 # --------------------------------------------------------------------------- commands
 
+def check_workload(config: dict) -> None:
+    """Run the workload once before testing, so a typo or a missing program stops here, not mid-session."""
+    if config.get('cwd') and not Path(config['cwd']).is_dir():
+        raise SystemExit(f"--cwd folder not found: {config['cwd']}")
+    print('Checking the workload runs...')
+    result = {}
+    for _ in range(2):  # one retry: a faulty core can fail a single run by chance
+        result = run_once(config, config['timeout'])
+        if result['status'] == 'ok':
+            print(f"  ok in {result['dur']:.2f} s")
+            return
+    raise SystemExit(f"The workload does not run ({result['status']}): {result.get('detail') or 'no output'}\n"
+                     'Fix the command (try it by itself first) and start again. Nothing was recorded.')
+
+
 def cmd_run(args) -> None:
     if args.workload == 'cmd' and not args.cmd:
         raise SystemExit('--workload cmd needs --cmd')
@@ -869,14 +900,15 @@ def cmd_run(args) -> None:
     if unfinished and not args.new:
         raise SystemExit(f'Session {unfinished[-1].name} is unfinished. Continue it with `coretest.py resume`, '
                          'or pass --new to start another.')
+    config = {'workload': args.workload, 'cmd': args.cmd, 'cwd': str(Path(args.cwd).resolve()) if args.cwd else None,
+              'out': args.out, 'expect': args.expect, 'timeout': args.timeout, 'scale': args.scale,
+              'pcores_only': args.pcores_only}
+    check_workload(config)
     topology = cpu_topology()
     session_dir = SESSIONS_DIR / time.strftime('%Y%m%d-%H%M%S')
     session_dir.mkdir(parents=True, exist_ok=False)
     print('Collecting system information...')
     info = system_info()
-    config = {'workload': args.workload, 'cmd': args.cmd, 'cwd': str(Path(args.cwd).resolve()) if args.cwd else None,
-              'out': args.out, 'expect': args.expect, 'timeout': args.timeout, 'scale': args.scale,
-              'pcores_only': args.pcores_only}
     state = {'version': VERSION, 'created': time.time(), 'phase': 'parallel', 'config': config,
              'topology': topology, 'system': info,
              'parallel': {'seconds': args.parallel_minutes * 60, 'done_seconds': 0},

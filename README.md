@@ -5,6 +5,14 @@ the same job over and over, pinned to one core at a time, and counts crashes,
 hangs and wrong answers per core. Single Python file, Windows 10/11, Python 3.9
 or newer, no extra packages.
 
+It has two goals:
+
+1. Find a BIOS workaround that makes the system stable again, such as capping
+   or disabling the failing core, and confirm by re-testing that it worked.
+2. Give you evidence for Intel support if you choose the warranty route: a
+   plain-text report naming the failing core, the tests that ran and the blue
+   screens Windows recorded.
+
 These chips (mostly i7 and i9 K-series) degrade at high boost voltage: Intel
 traced it to a clock tree circuit in each core that ages under high voltage and
 heat, called it "Vmin Shift Instability", and shipped microcode 0x125, 0x129
@@ -67,7 +75,8 @@ No Python packages are needed beyond the standard library.
 
 ## Test Steps
 
-1. `python coretest.py run` starts a new session.
+1. `python coretest.py run` runs the job once first. If it cannot run (for
+   example a typo in `--cmd`), it stops there and records nothing.
 2. It reads the CPU layout from Windows, splits it into P-cores and E-cores,
    and records the CPU, board, BIOS, microcode, RAM speed and recent blue
    screens. Everything goes into a session folder under
@@ -92,10 +101,15 @@ No Python packages are needed beyond the standard library.
    a core capped in the BIOS shows up as slower.
 9. The report is printed and saved in the session folder
    (`python coretest.py report` shows it again). For one faulty P-core it
-   suggests capping that core about 5 ratio steps lower (55 on an i9-14900K;
-   ASUS: Ai Tweaker > Performance Core Ratio > By Specific Core), then 2 more,
-   then disabling it (Advanced > CPU Configuration > Per P-Core Control). It
-   also checks for microcode 0x12B or newer, warns against undervolting while
+   suggests capping that core about 5 ratio steps lower (55 on an i9-14900K),
+   then 2 more, then disabling it. On ASUS boards such as the ROG Strix
+   Z790-I, it gives the exact settings:
+   - Ai Tweaker: leave Performance Core Ratio on Auto.
+   - Under Specific Performance Core, for Performance Core4 (if P4 failed):
+     set Specific Ratio Limit to 55 and leave Specific Voltage on Auto. Auto
+     lowers the voltage to match the lower ratio.
+   - To disable the core: Advanced > CPU Configuration > Per P-Core Control.
+   It also checks for microcode 0x12B or newer, warns against undervolting while
    errors continue, and points to RAM, ring or power settings when the errors
    are spread across cores. A separate `intel-support-report.txt` holds the
    facts only, without tuning advice, for an Intel support request.
@@ -105,6 +119,8 @@ No Python packages are needed beyond the standard library.
 
 To test with your own command instead of the built-in job, use
 `--workload cmd --cmd "gcc -O2 -c file.c -o {out}" --out file.o --cwd <dir>`.
+Use the full path to the program if it is not on PATH; `{out}` is replaced by
+the `--out` file, which is hashed after every run.
 Unit tests: `python -m unittest -v test_coretest`. Not affiliated with Intel;
 a clean result means this job found nothing, not that the CPU is healthy.
 
