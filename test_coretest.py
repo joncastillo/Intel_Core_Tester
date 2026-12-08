@@ -40,12 +40,12 @@ class AnalysisTests(unittest.TestCase):
         self.assertIn('Per P-Core Control', advice)
         asus_info = {**INFO, 'board': 'ASUSTeK COMPUTER INC. ROG STRIX Z790-I GAMING WIFI'}
         asus = '\n'.join(coretest.recommendations(analysis, asus_info, TOPOLOGY))
-        self.assertIn('Performance Core4: set its Specific Ratio Limit to 55 (5.5 GHz)', asus)
+        self.assertIn('set Performance Core4 Specific Ratio Limit to 55 (5.5 GHz)', asus)
         self.assertIn('leave its Specific Voltage on Auto', asus)
-        self.assertIn('drop to about 92%', asus)
+        self.assertIn('its speed should be about 92%', asus)
         self.assertIn('Do NOT undervolt', advice)
         self.assertIn('0x133', advice)
-        self.assertIn('warranty', advice)
+        self.assertIn('Warranty', advice)
 
     def test_silent_wrong_results_are_found_by_majority(self):
         events = results('percore', 'P0', 50) + results('percore', 'P1', 47, wrong=3)
@@ -75,7 +75,7 @@ class AnalysisTests(unittest.TestCase):
         events = results('parallel', 'P2', 300, crash=3) + results('percore', 'P2', 50)
         analysis = coretest.analyze(events, TOPOLOGY)
         advice = '\n'.join(coretest.recommendations(analysis, INFO, TOPOLOGY))
-        self.assertIn('only under full load', advice)
+        self.assertIn('only with all cores busy', advice)
 
     def test_capped_core_shows_lower_speed(self):
         events = [e for core in TOPOLOGY[:8]
@@ -88,6 +88,46 @@ class AnalysisTests(unittest.TestCase):
         self.assertAlmostEqual(coretest.binomial_tail(1, 1, 0.5), 0.5)
         self.assertEqual(coretest.binomial_tail(0, 10, 0.1), 1.0)
         self.assertLess(coretest.binomial_tail(4, 37, 0.002), 1e-5)
+
+
+class PlainReportTests(unittest.TestCase):
+    STATE = {'topology': TOPOLOGY, 'config': {'workload': 'cmd'}}
+
+    def test_empty_output_is_a_glitch_not_a_cpu_error(self):
+        events = [e for core in TOPOLOGY[:8] for e in results('percore', core['name'], 100)]
+        events[550]['hash'] = coretest.EMPTY_SHA256  # one run on P5 left an empty file
+        analysis = coretest.analyze(events, TOPOLOGY)
+        rows = analysis['phases']['percore']['rows']
+        self.assertEqual((rows['P5']['errors'], rows['P5']['nooutput']), (0, 1))
+        text = '\n'.join(coretest.verdict(analysis, self.STATE, None))
+        self.assertIn('NO PROBLEMS FOUND', text)
+        self.assertIn('1 run(s) finished without output (P5)', text)
+
+    def test_verdict_names_the_core_and_the_change_since_last_time(self):
+        before = []
+        for core in TOPOLOGY[:8]:
+            bad = core['name'] == 'P4'
+            before += results('percore', core['name'], 66 if bad else 75, crash=9 if bad else 0, dur=1.0)
+        after = [e for core in TOPOLOGY[:8] for e in results('percore', core['name'], 100, dur=1.04)]
+        old, new = coretest.analyze(before, TOPOLOGY), coretest.analyze(after, TOPOLOGY)
+        self.assertIn('FAILING CORE: P4. It failed 9 of 75 runs (12%)', ' '.join(coretest.verdict(old, self.STATE, None)))
+        text = ' '.join(coretest.verdict(new, self.STATE, old))
+        self.assertIn('P4 went from 9 failed of 75 to 0 of 100', text)
+        self.assertIn('every P-core is about 4% slower', text)
+        report = coretest.format_report(Path('s'), self.STATE, new, INFO, old, 'earlier')
+        self.assertTrue(report.isascii())
+        self.assertTrue(all(len(line) <= 80 for line in report.splitlines()), report)
+        for heading in ('RESULT', 'SPEED LIMITS IN EFFECT', 'WHAT TO DO', 'DETAILS'):
+            self.assertIn(heading, report)
+
+    def test_limits_seen_tells_an_all_core_cap_from_a_one_core_cap(self):
+        all_capped = {**INFO, 'clocks': {f'P{i}': 5500 for i in range(8)}}
+        self.assertIn('applying to all P-cores', ' '.join(coretest.limits_seen(all_capped)))
+        one_capped = {**INFO, 'clocks': {f'P{i}': 5500 if i == 4 else 5700 for i in range(8)}}
+        self.assertIn('P4 is held below the other P-cores', ' '.join(coretest.limits_seen(one_capped)))
+        stock = {**INFO, 'clocks': {f'P{i}': 6000 if i in (2, 3) else 5700 for i in range(8)}}
+        self.assertIn('no P-core cap is in effect', ' '.join(coretest.limits_seen(stock)))
+        self.assertIn('Not measured', ' '.join(coretest.limits_seen(INFO)))
 
 
 class SupportReportTests(unittest.TestCase):

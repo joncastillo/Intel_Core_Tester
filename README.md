@@ -58,7 +58,8 @@ seconds. Running `python coretest.py` again also continues an unfinished test.
 
 At the end it saves two files and prints where they are:
 
-- `report.txt`: results per core and what to change in the BIOS.
+- `report.txt`: in plain words, what was found, the speed limits the BIOS is
+  applying, what to do next, and the per-core details.
 - `intel-support-report.txt`: the evidence for a warranty claim. It lists
   your system, the tests that ran, which cores failed and how often, and the
   blue screens Windows recorded, with blanks for your batch (FPO) and serial
@@ -86,6 +87,10 @@ Options, if you need them:
    and records the CPU, board, BIOS, microcode, RAM speed and recent blue
    screens. Everything goes into a session folder under
    `%LOCALAPPDATA%\cpu-coretest\sessions\`.
+   It also measures each core's top speed under a one-core load (about 30
+   seconds). That shows any speed cap the BIOS applies, and whether it is on
+   one core or all of them. Power and voltage limits cannot be read from
+   Windows, so they are not shown.
 3. All-core phase (10 minutes, `--parallel-minutes`): one worker per logical
    processor, each locked to its own processor, running the job in a loop.
 4. One-core phase (50 rounds, `--rounds`, `--pcores-only` to skip E-cores):

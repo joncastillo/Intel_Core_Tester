@@ -52,13 +52,14 @@ import time
 import zlib
 from pathlib import Path
 
-VERSION = '1.1'
+VERSION = '1.2'
 REPO_URL = 'https://github.com/joncastillo/Intel_Core_Tester'
 BASE_DIR = Path(os.environ.get('LOCALAPPDATA', Path.home())) / 'cpu-coretest'
 SESSIONS_DIR = BASE_DIR / 'sessions'
 STARTUP_FILE = (Path(os.environ.get('APPDATA', Path.home())) / 'Microsoft' / 'Windows' / 'Start Menu' /
                 'Programs' / 'Startup' / 'cpu-coretest-resume.cmd')
 ERROR_STATUSES = ('crash', 'wrong', 'timeout', 'bsod')
+EMPTY_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
 MAX_BSOD_PER_TARGET = 2
 MAX_BSOD_PER_SESSION = 3
 BUILTIN_SEED = 20261208
@@ -185,7 +186,7 @@ def system_info() -> dict:
         "Id=1001;StartTime=(Get-Date).AddDays(-14)} -ErrorAction SilentlyContinue).Count;"
         "[pscustomobject]@{cpu=$c.Name.Trim();board=($m.Manufacturer+' '+$m.Product);bios=$b.SMBIOSBIOSVersion;"
         "ram_mts=@($r|ForEach-Object{$_.ConfiguredClockSpeed});ram_gb=[int](($r|Measure-Object Capacity -Sum).Sum/1GB);"
-        "os=($o.Caption+' build '+$o.BuildNumber);bugchecks_14d=$k}|ConvertTo-Json -Compress") or {}
+        "os=($o.Caption+' build '+$o.BuildNumber);base_mhz=[int]$c.MaxClockSpeed;bugchecks_14d=$k}|ConvertTo-Json -Compress") or {}
     info['microcode'] = microcode_revision()
     info['python'] = sys.version.split()[0]
     return info
@@ -336,8 +337,12 @@ def run_once(config: dict, timeout: float) -> dict:
         return {'status': 'crash', 'dur': duration, 'rc': proc.returncode, 'detail': first[:200]}
     if config['workload'] == 'builtin':
         result_hash = proc.stdout.decode('ascii', 'replace').strip()[:64]
+        if not result_hash:
+            return {'status': 'nooutput', 'dur': duration, 'detail': 'finished without printing a result'}
     elif out_path is not None:
-        result_hash = hashlib.sha256(out_path.read_bytes()).hexdigest() if out_path.exists() else 'missing-output'
+        if not out_path.exists() or out_path.stat().st_size == 0:
+            return {'status': 'nooutput', 'dur': duration, 'detail': 'finished without writing its output file'}
+        result_hash = hashlib.sha256(out_path.read_bytes()).hexdigest()
     else:
         result_hash = hashlib.sha256(proc.stdout).hexdigest()
     status = 'ok'
@@ -562,6 +567,96 @@ def drive(session_dir: Path) -> None:
 
 # --------------------------------------------------------------------------- analysis
 
+def measure_top_clocks(topology: list[dict], base_mhz: int) -> dict:
+    """Top clock of each P-core and each E-core cluster under a one-core load, read from Windows' counters.
+
+    This shows the limits the BIOS actually applies (a per-core cap, an all-core cap), which Windows cannot
+    read as settings. Uses PDH '% Processor Performance' x the base clock.
+    """
+    from ctypes import byref, c_double, c_ulong, c_void_p, windll, Structure
+
+    class Value(Structure):
+        _fields_ = [('status', c_ulong), ('value', c_double)]
+
+    pdh = windll.pdh
+    targets = [c for c in topology if c['kind'] == 'P' or c['index'] % 4 == 0]
+    everything = sum(c['mask'] for c in topology)
+    busy = 'import time\nt = time.time() + 2.2\nwhile time.time() < t: sum(i * i for i in range(2000))'
+    clocks = {}
+    for core in targets:
+        query, counter = c_void_p(), c_void_p()
+        if pdh.PdhOpenQueryW(None, 0, byref(query)):
+            return clocks
+        path = f"\\Processor Information(0,{core['lps'][0]})\\% Processor Performance"
+        try:
+            if pdh.PdhAddEnglishCounterW(query, path, 0, byref(counter)):
+                continue
+            set_affinity(1 << core['lps'][0])
+            child = subprocess.Popen([sys.executable, '-I', '-c', busy])
+            set_affinity(everything)
+            time.sleep(0.7)
+            pdh.PdhCollectQueryData(query)
+            time.sleep(1.2)
+            pdh.PdhCollectQueryData(query)
+            value = Value()
+            if not pdh.PdhGetFormattedCounterValue(counter, 0x200, None, byref(value)):  # PDH_FMT_DOUBLE
+                name = core['name'] if core['kind'] == 'P' else f"E{core['index']}-E{core['index'] + 3}"
+                clocks[name] = int(round(value.value / 100 * base_mhz, -2))
+            child.wait()
+        finally:
+            pdh.PdhCloseQuery(query)
+    return clocks
+
+
+def power_plan_max_state() -> int | None:
+    """'Maximum processor state' of the active Windows power plan (plugged in), in percent."""
+    try:
+        out = subprocess.run(['powercfg', '/query', 'SCHEME_CURRENT', 'SUB_PROCESSOR', 'PROCTHROTTLEMAX'],
+                             capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.search(r'AC Power Setting Index:\s*0x([0-9a-fA-F]+)', out)
+    return int(match.group(1), 16) if match else None
+
+
+def limits_seen(info: dict) -> list[str]:
+    """Plain sentences about the speed limits in effect, from what was measured at the start of the test."""
+    clocks = info.get('clocks') or {}
+    if not clocks:
+        return ['Not measured in this test (tests from version 1.2 on measure each core\'s top speed).']
+    p = {n: v for n, v in clocks.items() if n.startswith('P')}
+    e = {n: v for n, v in clocks.items() if n.startswith('E')}
+    out = []
+    if p:
+        if max(p.values()) - min(p.values()) <= 100:
+            out.append(f'All {len(p)} P-cores reach {max(p.values()) / 1000:.1f} GHz under a one-core load.')
+        else:
+            out.append('P-core top speeds under a one-core load: '
+                       + ', '.join(f'{n} {v / 1000:.1f}' for n, v in p.items()) + ' GHz.')
+        top, typical = max(p.values()), statistics.median(p.values())
+        held = [n for n, v in p.items() if v <= typical - 150]  # favoured cores boosting higher are normal
+        max_ratio = MAX_TURBO.get(cpu_model(info) or '')
+        if held:
+            out.append(f"{', '.join(held)} {'is' if len(held) == 1 else 'are'} held below the other P-cores: "
+                       'a per-core cap from the BIOS is in effect.')
+        elif max_ratio and top < max_ratio * 100 - 250:
+            out.append(f'That is below the stock top speed of up to {max_ratio / 10:.1f} GHz for this CPU, on every '
+                       'P-core: a BIOS limit is applying to all P-cores, not just one.')
+        elif max_ratio:
+            out.append('That matches stock speeds for this CPU: no P-core cap is in effect.')
+    if e:
+        out.append('E-core clusters reach ' + ', '.join(f'{n} {v / 1000:.1f}' for n, v in e.items()) + ' GHz.')
+    if info.get('plan_max_state') is not None and info['plan_max_state'] < 100:
+        out.append(f"The Windows power plan limits the CPU to {info['plan_max_state']}% (Maximum processor state).")
+    out.append('Power and voltage limits are BIOS settings Windows cannot read, so they are not shown.')
+    return out
+
+
+def spread_errors(per: dict) -> bool:
+    """Errors on many cores with none standing out: points at memory or shared parts, not one core."""
+    return not per['flagged'] and per['errors'] >= 5 and sum(1 for r in per['rows'].values() if r['errors']) > 2
+
+
 def binomial_tail(k: int, n: int, p: float) -> float:
     """P(X >= k) for X ~ Binomial(n, p)."""
     if k <= 0:
@@ -573,6 +668,9 @@ def binomial_tail(k: int, n: int, p: float) -> float:
 
 def analyze(events: list[dict], topology: list[dict]) -> dict:
     results = [e for e in events if e.get('ev') == 'result']
+    for e in results:  # sessions from before 'nooutput' existed recorded an empty file's hash as a result
+        if e.get('status') == 'ok' and e.get('hash') in (EMPTY_SHA256, 'missing-output'):
+            e['status'] = 'nooutput'
     good_hashes = collections.Counter(e['hash'] for e in results if e.get('status') == 'ok' and e.get('hash'))
     reference = None
     if good_hashes:
@@ -594,7 +692,7 @@ def analyze(events: list[dict], topology: list[dict]) -> dict:
             durations = [e['dur'] for e in mine if e.get('status') == 'ok' and e.get('dur')]
             rows[name] = {'kind': kinds[name], 'runs': len(mine), 'ok': statuses['ok'],
                           'errors': sum(statuses[s] for s in ERROR_STATUSES),
-                          **{s: statuses[s] for s in ERROR_STATUSES + ('reset', 'interrupted', 'bsod-unattributed')},
+                          **{s: statuses[s] for s in ERROR_STATUSES + ('reset', 'interrupted', 'bsod-unattributed', 'nooutput')},
                           'median_dur': statistics.median(durations) if durations else None,
                           'details': [e.get('detail', '') for e in mine if e['status'] in ERROR_STATUSES][:5]}
         for kind in ('P', 'E'):
@@ -633,6 +731,7 @@ def is_raptor_lake(info: dict) -> bool:
 
 
 def recommendations(analysis: dict, info: dict, topology: list[dict]) -> list[str]:
+    """What to do, in order. Each item is one paragraph; a line break starts an indented sub-step."""
     par, per = analysis['phases']['parallel'], analysis['phases']['percore']
     model = cpu_model(info)
     max_ratio = MAX_TURBO.get(model or '')
@@ -643,117 +742,200 @@ def recommendations(analysis: dict, info: dict, topology: list[dict]) -> list[st
     e_flagged = [n for n in flagged if n.startswith('E')]
     errors_any = par['errors'] + per['errors'] + par['unattributed_bsod']
     if errors_any == 0 and par['resets'] + per['resets'] == 0:
-        advice.append('No errors in either phase. This workload did not expose a fault; if Windows still crashes, '
-                      'run longer (more rounds) or use a workload closer to what crashes (--workload cmd).')
-    if 0 < per['errors'] and not flagged:
-        advice.append(f"Per-core phase had {per['errors']} error(s) but no core stands out statistically. "
-                      'Run more rounds (for example --rounds 200 --pcores-only) before changing anything.')
-    for name in p_flagged:
-        r = per['rows'][name]
-        core = next(c for c in topology if c['name'] == name)
-        cap = f'{max_ratio - 5} ({(max_ratio - 5) / 10:.1f} GHz)' if max_ratio else '5 bins (500 MHz) below its maximum'
-        cap2 = f'{max_ratio - 7}' if max_ratio else '7 bins below its maximum'
-        i = core['index']
-        if 'ASUS' in (info.get('board') or '').upper():
-            step1 = (f"Cap its ratio. In Ai Tweaker, leave Performance Core Ratio on Auto (the per-core settings are "
-                     f"hidden in some other modes). Under Specific Performance Core, find Performance Core{i}: set "
-                     f"its Specific Ratio Limit to {cap} and leave its Specific Voltage on Auto (Auto lowers the "
-                     f"voltage to match the lower ratio; a manual voltage would not). Leave every other core on Auto.")
-            step3 = (f"If they still continue, disable it: Advanced > CPU Configuration > Per P-Core Control = "
-                     f"Enabled, then Performance Core{i} = Disabled.")
-        else:
-            step1 = (f"Cap its ratio: in the BIOS, set a per-core ratio limit for P-core {i} to {cap}. Leave that "
-                     'core\'s voltage on Auto and every other core on Auto.')
-            step3 = f'If they still continue, disable P-core {i} in the BIOS (often called Per P-Core Control).'
-        advice.append(
-            f"{name} (Windows logical CPUs {','.join(map(str, core['lps']))}) is faulty: {r['errors']} errors in "
-            f"{r['runs']} single-core runs (p={r['p_value']:.1e}). Fix in order, and after each step run the "
-            f"same test again (the next report compares itself with this one):\n"
-            f"     1. {step1}\n"
-            f"     2. If errors continue, lower it to {cap2}.\n"
-            f"     3. {step3}\n"
-            f"     The BIOS counts P-cores from 0 like this report, but check: after the cap, {name}'s speed in the "
-            f"report should drop to about {(max_ratio - 5) / max_ratio * 100 if max_ratio else 91:.0f}%. "
-            f"If a different core slows down instead, move the cap to that core's number.")
-    for name in e_flagged:
-        core = next(c for c in topology if c['name'] == name)
-        advice.append(
-            f"{name} (logical CPU {core['lps'][0]}) is faulty. E-cores come in clusters of four (this one is probably "
-            f"in cluster {core['index'] // 4}). Lower the E-core ratio by 2-3 bins, or disable that cluster "
-            '(Advanced > CPU Configuration > Per E-Core Control).')
+        advice.append('No errors, so nothing to change. If Windows still crashes, run a longer test: '
+                      'python coretest.py --rounds 200')
+    if spread_errors(per):
+        advice.append(f"Errors were spread over many cores ({per['errors']} in all) and no core stands out. That "
+                      'points to something they share, not one bad core, so capping or disabling cores will not '
+                      'help. Turn XMP off, test the memory with Memtest86+, and lower the ring (cache) ratio by 2 '
+                      'or 3.')
+    elif 0 < per['errors'] and not flagged:
+        advice.append(f"Nothing to change yet. {per['errors']} stray error(s) are too few to blame a core. To be "
+                      'sure, run a longer test: python coretest.py --rounds 200 --pcores-only')
     if len(flagged) > 2:
-        advice.append(f"{len(flagged)} cores show errors. That points to something they share (ring bus, L3 cache, "
-                      'memory controller) rather than one bad core: disabling cores will not help. '
-                      'Run memory at stock (XMP off), lower the ring/cache ratio by 2-3, and test RAM with Memtest86+.')
-    if par['errors'] and not per['errors']:
-        advice.append(f"Errors appeared only under full load ({par['errors']} in the parallel phase). Suspect power or "
-                      'heat: use the Intel Default Settings power profile, check CPU temperatures (should stay under '
-                      '~95 C), and consider capping the all-core ratio 1-2 bins lower.')
-    if par['unattributed_bsod']:
-        advice.append('Windows crashed during the parallel phase, where every core was busy, so the crash cannot be '
-                      'pinned on one core. Treat it as a full-load instability (see power/heat advice).')
-    if par['resets'] + per['resets']:
-        advice.append('The PC restarted without a bugcheck during testing (a hard hang, reset or power cut). '
-                      'If you did not cause it, treat it as a crash.')
-    if errors_any and raptor:
-        microcode = info.get('microcode')
-        mc = f'{microcode:#x}' if isinstance(microcode, int) else 'unknown'
-        ok = isinstance(microcode, int) and microcode >= 0x12B
+        advice.append(f"{len(flagged)} cores failed. That points to something they share, not one bad core, so "
+                      'capping or disabling cores will not help. Turn XMP off, test the memory with Memtest86+, and '
+                      'lower the ring (cache) ratio by 2 or 3.')
+    for name in (p_flagged if len(flagged) <= 2 else []):
+        core = next(c for c in topology if c['name'] == name)
+        i = core['index']
+        cap = f'{max_ratio - 5} ({(max_ratio - 5) / 10:.1f} GHz)' if max_ratio else '5 steps (500 MHz) below its maximum'
+        cap2 = f'{max_ratio - 7}' if max_ratio else '7 steps below its maximum'
+        expect = f'{(max_ratio - 5) / max_ratio * 100:.0f}%' if max_ratio else 'about 91%'
+        if 'ASUS' in (info.get('board') or '').upper():
+            step1 = (f"In the BIOS, Ai Tweaker: leave Performance Core Ratio on Auto. Under Specific Performance "
+                     f"Core, set Performance Core{i} Specific Ratio Limit to {cap} and leave its Specific Voltage "
+                     'on Auto. Leave every other core on Auto.')
+            step3 = (f'Still failing: disable it in Advanced > CPU Configuration > Per P-Core Control '
+                     f'(Performance Core{i} = Disabled).')
+        else:
+            step1 = (f'In the BIOS, set a per-core ratio limit for P-core {i} to {cap}. Leave its voltage and every '
+                     'other core on Auto.')
+            step3 = f'Still failing: disable P-core {i} in the BIOS (often called Per P-Core Control).'
         advice.append(
-            f"Voltage: this is a 13th/14th-gen Core CPU, whose cores degrade at high boost voltage. Microcode is {mc}"
-            + (' (0x12B or newer, which caps voltage at 1.55 V: good).' if ok else
-               ' - update the BIOS to get microcode 0x12B or newer, which caps the voltage.')
-            + ' Optionally set IA VR Voltage Limit to 1500 mV in the BIOS. Do NOT undervolt (negative offset or a '
-              'lower AC load line) while errors persist: a degraded core needs more voltage at a given clock, not '
-              'less, so undervolting makes it worse. Lowering the ratio is what safely lowers its voltage.')
-        advice.append('A degraded 13th/14th-gen CPU is covered by Intel\'s extended 5-year warranty. Caps and disabled '
-                      'cores are workarounds; the damage usually worsens, so an RMA is the real fix.')
+            f'Slow down {name}, then run this test again after each step:\n'
+            f'a) {step1}\n'
+            f'b) Still failing: lower it to {cap2}.\n'
+            f'c) {step3}\n'
+            f"Check the cap landed on {name}: in the next report its speed should be about {expect} and the "
+            'other cores about 100%. If every core slowed down, the limit was set for all cores, not just this one.')
+    for name in (e_flagged if len(flagged) <= 2 else []):
+        core = next(c for c in topology if c['name'] == name)
+        advice.append(f"Slow down the E-core cluster {name} belongs to (cluster {core['index'] // 4}): lower the "
+                      'E-core ratio by 2 or 3, or disable that cluster in Advanced > CPU Configuration.')
+    if par['errors'] and not per['errors']:
+        advice.append('Errors happened only with all cores busy. Suspect power or heat: use the Intel Default '
+                      'Settings power profile, check the CPU stays under about 95 C, and lower the all-core ratio '
+                      'by 1 or 2.')
+    if par['unattributed_bsod']:
+        advice.append('Windows blue-screened while all cores were busy, so no single core can be blamed. Treat it '
+                      'like the power and heat case above.')
+    if par['resets'] + per['resets']:
+        advice.append('The PC restarted without a blue screen during the test (a freeze, reset or power cut). If '
+                      'you did not cause it, treat it as a crash.')
+    if flagged and raptor:
+        microcode = info.get('microcode')
+        ok = isinstance(microcode, int) and microcode >= 0x12B
+        mc = f'{microcode:#x}' if isinstance(microcode, int) else 'unknown'
+        advice.append(
+            ('Voltage: your BIOS has Intel\'s voltage fix (microcode ' + mc + ', 0x12B or newer is needed). '
+             if ok else f'Voltage: update the BIOS. Microcode {mc} lacks Intel\'s voltage fix (0x12B or newer). ')
+            + 'Do NOT undervolt while errors continue: a worn core needs more voltage, not less. Lowering its '
+              'ratio is the safe way to lower its voltage.')
+        advice.append('Warranty: Intel covers this failure for 5 years. Slowing a core down is a workaround and the '
+                      'wear can continue, so consider a replacement. intel-support-report.txt in the same folder '
+                      'is ready to send.')
     if errors_any and any((m or 0) > 5600 for m in info.get('ram_mts') or []):
-        advice.append(f"RAM runs at {max(info['ram_mts'])} MT/s (XMP/overclock). Re-test with XMP off to rule it out.")
+        advice.append(f"Memory runs at {max(info['ram_mts'])} MT/s (XMP), above Intel's 5600. If errors continue, "
+                      're-test with XMP off to rule the memory out.')
     return advice
 
 
-def format_report(session_dir: Path, state: dict, analysis: dict, info: dict, compare: dict | None = None) -> str:
-    lines = [f"CPU core stability report - session {session_dir.name}",
-             f"CPU: {info.get('cpu', '?')} | board: {info.get('board', '?')} | BIOS {info.get('bios', '?')} | "
-             f"microcode {info['microcode']:#x}" if isinstance(info.get('microcode'), int) else
-             f"CPU: {info.get('cpu', '?')}",
-             f"RAM: {info.get('ram_gb', '?')} GB at {info.get('ram_mts')} MT/s | blue screens in the last 14 days: "
-             f"{info.get('bugchecks_14d', '?')}",
-             f"Workload: {state['config']['workload']} | blue screens during this session: {state.get('bsod_count', 0)}"
-             + (f" | stopped early: {state['stopped_reason']}" if state.get('stopped_reason') else ''), '']
-    titles = {'parallel': 'Phase 1 - parallel (all cores busy)', 'percore': 'Phase 2 - one core at a time'}
+def _wrap_item(number: int, text: str) -> list[str]:
+    lines = []
+    for j, part in enumerate(text.split('\n')):
+        if j == 0:
+            lines += textwrap.wrap(part, 78, initial_indent=f'{number}. ', subsequent_indent='   ')
+        else:
+            lines += textwrap.wrap(part, 78, initial_indent='   ', subsequent_indent='      ')
+    return lines
+
+
+def _failures(r: dict) -> str:
+    words = {'crash': 'crashed', 'wrong': 'wrong answer', 'timeout': 'hung', 'bsod': 'blue screen'}
+    return ', '.join(f'{r[s]} {words[s]}' for s in ERROR_STATUSES if r[s])
+
+
+def verdict(analysis: dict, state: dict, compare: dict | None) -> list[str]:
+    """Plain-language summary: what was found, and what changed since the previous test."""
+    par, per = analysis['phases']['parallel'], analysis['phases']['percore']
+    flagged = per['flagged']
+    out = []
+    if per['runs']:
+        tested = [n for n, r in per['rows'].items() if r['runs']]
+        if len(flagged) > 2:
+            out.append(f"ERRORS ON MANY CORES ({', '.join(flagged)}). That points to memory or something the cores "
+                       'share, not one bad core.')
+        elif flagged:
+            for name in flagged:
+                r = per['rows'][name]
+                same = [n for n in tested if n not in flagged and per['rows'][n]['kind'] == r['kind']]
+                o_runs = sum(per['rows'][n]['runs'] for n in same)
+                o_err = sum(per['rows'][n]['errors'] for n in same)
+                out.append(f"FAILING CORE: {name}. It failed {r['errors']} of {r['runs']} runs "
+                           f"({r['errors'] / r['runs'] * 100:.0f}%), while the other {len(same)} "
+                           f"{r['kind']}-cores failed {o_err} of {o_runs}.")
+        elif spread_errors(per):
+            out.append(f"ERRORS SPREAD OVER MANY CORES ({per['errors']} in all), with no core standing out. That "
+                       'points to memory or something the cores share, not one bad core.')
+        elif per['errors']:
+            stray = ', '.join(f"{n} {r['errors']} of {r['runs']}" for n, r in per['rows'].items() if r['errors'])
+            out.append(f"NO FAILING CORE FOUND. There were {per['errors']} stray error(s) ({stray}), too few to "
+                       'point at a core.')
+        else:
+            out.append(f"NO PROBLEMS FOUND. All {len(tested)} cores passed all {per['runs']} one-core runs.")
+    if par['runs']:
+        if par['errors'] or par['unattributed_bsod']:
+            out.append(f"With all cores busy: {par['errors']} error(s)"
+                       + (f" and {par['unattributed_bsod']} blue screen(s)" if par['unattributed_bsod'] else '')
+                       + f" in {par['runs']} runs.")
+        else:
+            out.append(f"With all cores busy: no errors in {par['runs']} runs.")
+    glitches = [(n, r['nooutput']) for p in (par, per) for n, r in p['rows'].items() if r.get('nooutput')]
+    if glitches:
+        out.append(f"{sum(c for _, c in glitches)} run(s) finished without output ("
+                   + ', '.join(n for n, _ in glitches) + '). That is a file or system hiccup, not a CPU error, '
+                   'so it is not counted.')
+    if state.get('stopped_reason'):
+        out.append(f"The test stopped early: {state['stopped_reason']}.")
+    if compare and per['runs'] and compare['phases']['percore']['runs']:
+        old_rows = compare['phases']['percore']['rows']
+        changed = [n for n, r in per['rows'].items()
+                   if r['runs'] and old_rows.get(n, {}).get('runs') and (r['errors'] or old_rows[n]['errors'])]
+        for n in changed:
+            o, r = old_rows[n], per['rows'][n]
+            out.append(f"Since your previous test: {n} went from {o['errors']} failed of {o['runs']} to "
+                       f"{r['errors']} of {r['runs']}.")
+        speeds = {n: old_rows[n]['median_dur'] / r['median_dur'] for n, r in per['rows'].items()
+                  if r.get('median_dur') and old_rows.get(n, {}).get('median_dur') and r['kind'] == 'P'}
+        if len(speeds) >= 2:
+            values = sorted(speeds.values())
+            middle = statistics.median(values)
+            slow = [n for n, v in speeds.items() if v < middle - 0.03]
+            if slow:
+                out.append(f"Since your previous test, {', '.join(slow)} slowed down compared with the other "
+                           'P-cores, so a BIOS cap is on that core.')
+            elif middle < 0.97:
+                out.append(f'Since your previous test, every P-core is about {(1 - middle) * 100:.0f}% slower, so '
+                           'a BIOS limit is applying to all of them, not just one.')
+    return out
+
+
+def format_report(session_dir: Path, state: dict, analysis: dict, info: dict, compare: dict | None = None,
+                  compare_name: str | None = None) -> str:
+    ram = [m for m in info.get('ram_mts') or [] if m]
+    lines = ['CPU CORE TEST REPORT', '===================='] + textwrap.wrap(
+        f"Session {session_dir.name}: {info.get('cpu', '?')}, {info.get('board', '?')}, BIOS "
+        f"{info.get('bios', '?')}, memory at {max(ram) if ram else '?'} MT/s.", 78)
+    if compare_name:
+        lines.append(f'Compared with your previous test, session {compare_name}.')
+    lines += ['', 'RESULT', '------']
+    for sentence in verdict(analysis, state, compare):
+        lines += textwrap.wrap(sentence, 78) + ['']
+    lines += ['SPEED LIMITS IN EFFECT', '----------------------']
+    for sentence in limits_seen(info):
+        lines += textwrap.wrap(sentence, 78)
+    lines += ['', 'WHAT TO DO', '----------']
+    for i, item in enumerate(recommendations(analysis, info, state['topology']), 1):
+        lines += _wrap_item(i, item) + ['']
+    lines += ['DETAILS', '-------']
+    titles = {'parallel': 'All cores at once', 'percore': 'One core at a time'}
     for phase in ('parallel', 'percore'):
         p = analysis['phases'][phase]
-        lines.append(f"{titles[phase]}: {p['runs']} runs, {p['errors']} errors"
-                     + (f", flagged: {', '.join(p['flagged'])}" if p['flagged'] else ''))
         if not p['runs']:
-            lines.append('  (not run)')
-            lines.append('')
+            lines += [f'{titles[phase]}: skipped.', '']
             continue
-        lines.append(f"  {'core':<5}{'runs':>6}{'ok':>6}{'crash':>7}{'wrong':>7}{'tmout':>7}{'bsod':>6}"
-                     f"{'speed':>8}  notes")
+        lines.append(f"{titles[phase]}: {p['runs']} runs, {p['errors']} failed.")
+        before = compare['phases'][phase]['rows'] if compare else {}
+        lines.append(f"  {'core':<6}{'runs':>6}{'failed':>8}{'speed':>8}  "
+                     + ('before  ' if before else '') + 'notes')
         for name, r in p['rows'].items():
             if not r['runs']:
                 continue
-            note = ' <-- FAULTY' if name in p['flagged'] else ''
-            if compare and name in compare['phases'][phase]['rows']:
-                old = compare['phases'][phase]['rows'][name]
-                if old.get('median_dur') and r.get('median_dur'):
-                    note += f"  speed vs before {old['median_dur'] / r['median_dur'] * 100 - 100:+.0f}%"
-                note += f"  errors before {old['errors']}/{old['runs']}"
             speed = f"{r['rel_speed'] * 100:.0f}%" if r.get('rel_speed') else '-'
-            lines.append(f"  {name:<5}{r['runs']:>6}{r['ok']:>6}{r['crash']:>7}{r['wrong']:>7}{r['timeout']:>7}"
-                         f"{r['bsod']:>6}{speed:>8}{note}")
-            for detail in r['details'][:3]:
-                lines.append(f"        - {detail}")
+            old = before.get(name)
+            was = f"{old['errors']}/{old['runs']}" if old and old['runs'] else '-'
+            notes = ' '.join(x for x in (('FAILING' if name in p['flagged'] else ''), _failures(r),
+                                         (f"{r['nooutput']} no output" if r.get('nooutput') else '')) if x)
+            lines.append((f"  {name:<6}{r['runs']:>6}{r['errors']:>8}{speed:>8}  "
+                          + (f'{was:<8}' if before else '') + notes).rstrip())
+            for detail in list(dict.fromkeys(d for d in r['details'] if d))[:2]:
+                lines.append(f'          {detail[:66]}')
         lines.append('')
-    lines.append('Speed is relative to the median of the same core type (100% = typical). '
-                 'A capped core shows a lower figure.')
-    lines.append('')
-    lines.append('Recommendations:')
-    for i, item in enumerate(recommendations(analysis, info, state['topology']), 1):
-        lines.append(f'  {i}. {item}')
+    lines += textwrap.wrap('Key: failed = runs that crashed, hung, gave a wrong answer or blue-screened. speed = how '
+                           'fast the core ran compared with the other cores of its type (100% is typical; a core '
+                           'slowed in the BIOS shows less).' + (' before = failed/runs in the previous test.'
+                                                                if compare else ''), 78)
     return '\n'.join(lines)
 
 
@@ -812,6 +994,9 @@ def format_support_report(session_dir: Path, state: dict, analysis: dict, info: 
             f"Memory:       {info.get('ram_gb', '?')} GB at {max(ram) if ram else '?'} MT/s",
             f"OS:           {info.get('os', '?')}",
             f"Blue screens: {info.get('bugchecks_14d', '?')} in the 14 days before testing"]
+    out += ['', 'SPEED LIMITS IN EFFECT', '----------------------']
+    for sentence in limits_seen(info):
+        out += _para(sentence)
 
     out += ['', 'TESTS PERFORMED', '---------------',
             f'Test period: {_stamp(start)} to {_stamp(end)}.']
@@ -925,9 +1110,8 @@ def write_report(session_dir: Path, compare_dir: Path | None = None) -> str:
     analysis = analyze(all_run_events(session_dir), state['topology'])
     compare_dir = compare_dir or previous_session(session_dir)
     compare = analyze(all_run_events(compare_dir), load_state(compare_dir)['topology']) if compare_dir else None
-    text = format_report(session_dir, state, analysis, state.get('system', {}), compare)
-    if compare_dir:
-        text = text.replace('\n', f'\nCompared with the previous test, session {compare_dir.name}\n', 1)
+    text = format_report(session_dir, state, analysis, state.get('system', {}), compare,
+                         compare_dir.name if compare_dir else None)
     paths = session_paths(session_dir)
     paths['report'].write_text(text + '\n', encoding='utf-8')
     atomic_write_json(paths['report_json'], {'analysis': analysis, 'system': state.get('system', {}),
@@ -971,6 +1155,9 @@ def cmd_run(args) -> None:
     session_dir.mkdir(parents=True, exist_ok=False)
     print('Collecting system information...')
     info = system_info()
+    print("Measuring each core's top speed, to see any BIOS limits (about 30 s)...")
+    info['clocks'] = measure_top_clocks(topology, info.get('base_mhz') or 0) if info.get('base_mhz') else {}
+    info['plan_max_state'] = power_plan_max_state()
     state = {'version': VERSION, 'created': time.time(), 'phase': 'parallel', 'config': config,
              'topology': topology, 'system': info,
              'parallel': {'seconds': args.parallel_minutes * 60, 'done_seconds': 0},
