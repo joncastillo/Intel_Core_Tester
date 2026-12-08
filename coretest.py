@@ -1,0 +1,839 @@
+"""Per-core CPU stability tester for Windows, with crash-safe logging and resume.
+
+A session runs two phases:
+  1. parallel  - one pinned worker per logical processor, all at once (heat and power stress)
+  2. per-core  - one physical core at a time, round-robin (lets the busy core boost to its maximum)
+
+Every run is appended to a JSON-lines log and fsync'd, and the session state is rewritten
+atomically after each step. After a blue screen, `resume` finds the run that was in progress,
+asks the Windows event log whether a bugcheck happened, attributes it to that core, and continues.
+
+Commands:
+  python coretest.py run [options]        start a new session (parallel, then per-core)
+  python coretest.py resume [--session]   continue the latest unfinished session
+  python coretest.py status [--session]   show progress
+  python coretest.py report [--session] [--compare OTHER]
+  python coretest.py autoresume on|off    resume automatically at logon (Startup folder, no admin)
+  python coretest.py list                 list sessions
+
+Workloads:
+  builtin  (default) deterministic hashing, compression and big-integer maths in a child process;
+           any run whose result differs from the majority is a silent computation error.
+  cmd      your own command (for example a compiler run) via --cmd, optionally hashing --out.
+           Example from the gpu-unlock repo (run with --cwd windows/ad104-msi):
+             --workload cmd --cmd "gcc -std=c11 -O2 -Icompat -Ivendor/edk2/Include
+               -Ivendor/edk2/Include/X64 -D__KERNEL__ -DGU_UEFI_PORT -DGU_ASUS_AD102_PROFILE
+               -DGU_ASUS_RELEASE_CANARY -DGU_ENTRY_LATCHED_SS1_FULL -ffreestanding -fno-builtin
+               -fno-stack-protector -mno-stack-arg-probe -mno-red-zone -fshort-wchar
+               -c asus_release.c -o {out}" --out coretest.o
+
+Windows only. Supports up to 64 logical processors (processor group 0).
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import ctypes
+import hashlib
+import json
+import lzma
+import math
+import os
+import re
+import statistics
+import subprocess
+import sys
+import time
+import zlib
+from pathlib import Path
+
+VERSION = '1.0'
+BASE_DIR = Path(os.environ.get('LOCALAPPDATA', Path.home())) / 'cpu-coretest'
+SESSIONS_DIR = BASE_DIR / 'sessions'
+STARTUP_FILE = (Path(os.environ.get('APPDATA', Path.home())) / 'Microsoft' / 'Windows' / 'Start Menu' /
+                'Programs' / 'Startup' / 'cpu-coretest-resume.cmd')
+ERROR_STATUSES = ('crash', 'wrong', 'timeout', 'bsod')
+MAX_BSOD_PER_TARGET = 2
+MAX_BSOD_PER_SESSION = 3
+BUILTIN_SEED = 20261208
+
+# Approximate maximum P-core turbo ratio (favoured cores) for Intel desktop parts.
+MAX_TURBO = {
+    '14900KS': 62, '14900K': 60, '14900KF': 60, '14900F': 58, '14900': 58,
+    '13900KS': 60, '13900K': 58, '13900KF': 58, '13900F': 56, '13900': 56,
+    '14700K': 56, '14700KF': 56, '14700F': 54, '14700': 54,
+    '13700K': 54, '13700KF': 54, '13700F': 52, '13700': 52,
+    '14600K': 53, '14600KF': 53, '13600K': 51, '13600KF': 51,
+}
+
+
+# --------------------------------------------------------------------------- durable I/O
+
+def fsync_append(path: Path, record: dict) -> None:
+    """Append one JSON line and force it to disk so it survives a bugcheck."""
+    with open(path, 'a', encoding='utf-8') as stream:
+        stream.write(json.dumps(record, separators=(',', ':')) + '\n')
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def atomic_write_json(path: Path, data: dict) -> None:
+    tmp = path.with_suffix(path.suffix + '.tmp')
+    with open(tmp, 'w', encoding='utf-8') as stream:
+        json.dump(data, stream, indent=1)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(tmp, path)
+
+
+def read_jsonl(path: Path) -> list[dict]:
+    records = []
+    if not path.exists():
+        return records
+    with open(path, encoding='utf-8', errors='replace') as stream:
+        for line in stream:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                records.append(json.loads(line))
+            except json.JSONDecodeError:
+                pass  # a torn final line after a power loss
+    return records
+
+
+# --------------------------------------------------------------------------- Windows helpers
+
+def cpu_topology() -> list[dict]:
+    """One entry per physical core: kind P/E, Windows core index, logical processors."""
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    length = ctypes.c_ulong(0)
+    kernel32.GetSystemCpuSetInformation(None, 0, ctypes.byref(length), None, 0)
+    buffer = ctypes.create_string_buffer(length.value)
+    if not kernel32.GetSystemCpuSetInformation(buffer, length, ctypes.byref(length), None, 0):
+        raise OSError(ctypes.get_last_error(), 'GetSystemCpuSetInformation failed')
+    raw = buffer.raw
+    entries, offset = [], 0
+    while offset < length.value:
+        size = int.from_bytes(raw[offset:offset + 4], 'little')
+        group = int.from_bytes(raw[offset + 12:offset + 14], 'little')
+        entries.append({'group': group, 'lp': raw[offset + 14], 'core': raw[offset + 15],
+                        'efficiency': raw[offset + 18]})
+        offset += size
+    if any(e['group'] for e in entries):
+        raise SystemExit('More than one processor group (over 64 logical processors) is not supported.')
+    top = max(e['efficiency'] for e in entries)
+    hybrid = top != min(e['efficiency'] for e in entries)
+    cores = collections.OrderedDict()
+    for e in sorted(entries, key=lambda x: x['lp']):
+        cores.setdefault(e['core'], {'core': e['core'], 'lps': [], 'efficiency': e['efficiency']})['lps'].append(e['lp'])
+    result, p_index, e_index = [], 0, 0
+    for core in cores.values():
+        kind = 'P' if (not hybrid or core['efficiency'] == top) else 'E'
+        index = p_index if kind == 'P' else e_index
+        if kind == 'P':
+            p_index += 1
+        else:
+            e_index += 1
+        result.append({'name': f'{kind}{index}', 'kind': kind, 'index': index, 'win_core': core['core'],
+                       'lps': core['lps'], 'mask': sum(1 << lp for lp in core['lps'])})
+    return result
+
+
+def set_affinity(mask: int) -> None:
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+    kernel32.SetProcessAffinityMask.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    if not kernel32.SetProcessAffinityMask(kernel32.GetCurrentProcess(), mask):
+        raise OSError(ctypes.get_last_error(), f'SetProcessAffinityMask({mask:#x}) failed')
+
+
+def powershell_json(script: str, timeout: int = 60):
+    try:
+        out = subprocess.run(['powershell', '-NoProfile', '-NonInteractive', '-Command', script],
+                             capture_output=True, text=True, timeout=timeout)
+        text = out.stdout.strip()
+        return json.loads(text) if text else None
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        return None
+
+
+def microcode_revision() -> int | None:
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r'HARDWARE\DESCRIPTION\System\CentralProcessor\0') as key:
+            value, _ = winreg.QueryValueEx(key, 'Update Revision')
+        raw = int.from_bytes(bytes(value), 'little')
+        return raw >> 32 if len(value) >= 8 and raw >> 32 else raw & 0xffffffff
+    except OSError:
+        return None
+
+
+def system_info() -> dict:
+    info = powershell_json(
+        "$c=Get-CimInstance Win32_Processor|Select-Object -First 1;$b=Get-CimInstance Win32_BIOS;"
+        "$m=Get-CimInstance Win32_BaseBoard;$r=@(Get-CimInstance Win32_PhysicalMemory);"
+        "$k=@(Get-WinEvent -FilterHashtable @{LogName='System';ProviderName='Microsoft-Windows-WER-SystemErrorReporting';"
+        "Id=1001;StartTime=(Get-Date).AddDays(-14)} -ErrorAction SilentlyContinue).Count;"
+        "[pscustomobject]@{cpu=$c.Name.Trim();board=($m.Manufacturer+' '+$m.Product);bios=$b.SMBIOSBIOSVersion;"
+        "ram_mts=@($r|ForEach-Object{$_.ConfiguredClockSpeed});ram_gb=[int](($r|Measure-Object Capacity -Sum).Sum/1GB);"
+        "bugchecks_14d=$k}|ConvertTo-Json -Compress") or {}
+    info['microcode'] = microcode_revision()
+    info['python'] = sys.version.split()[0]
+    return info
+
+
+def bugchecks_since(epoch: float) -> list[dict]:
+    """Bugchecks and unclean resets recorded by Windows since the given time."""
+    script = (
+        f"$s=[DateTimeOffset]::FromUnixTimeSeconds({int(epoch) - 5}).LocalDateTime;"
+        "$e=@(Get-WinEvent -FilterHashtable @{LogName='System';StartTime=$s} -ErrorAction SilentlyContinue|"
+        "Where-Object{($_.ProviderName -eq 'Microsoft-Windows-WER-SystemErrorReporting' -and $_.Id -eq 1001) -or "
+        "($_.ProviderName -eq 'Microsoft-Windows-Kernel-Power' -and $_.Id -eq 41)});"
+        "@($e|ForEach-Object{$x=[xml]$_.ToXml();$d=@{};foreach($n in $x.Event.EventData.Data){$d[$n.Name]=$n.'#text'};"
+        "[pscustomobject]@{time=([DateTimeOffset]$_.TimeCreated).ToUnixTimeSeconds();id=$_.Id;"
+        "code=$(if($_.Id -eq 1001){if($_.Message -match 'bugcheck was: (0x[0-9a-fA-F]+)'){$Matches[1]}}else{$d['BugcheckCode']});"
+        "power_button=$(if($_.Id -eq 41){$d['PowerButtonTimestamp']})}})|ConvertTo-Json -Compress -AsArray")
+    result = powershell_json(script)
+    return result if isinstance(result, list) else []
+
+
+def classify_interruption(events: list[dict]) -> tuple[str, str]:
+    """Turn Windows events after an interrupted run into a status and a short detail."""
+    for e in events:
+        if e.get('id') == 1001 and e.get('code'):
+            return 'bsod', f"bugcheck {e['code']}"
+    for e in events:
+        if e.get('id') == 41:
+            code = str(e.get('code') or '0')
+            if code not in ('0', '0x0'):
+                return 'bsod', f'bugcheck {int(code):#x}' if code.isdigit() else f'bugcheck {code}'
+            if str(e.get('power_button') or '0') not in ('0', ''):
+                return 'interrupted', 'power button pressed'
+            return 'reset', 'unclean restart without a bugcheck (hang, reset or power loss)'
+    return 'interrupted', 'stopped without a crash (closed or shut down normally)'
+
+
+# --------------------------------------------------------------------------- workloads
+
+def builtin_workload(seed: int, scale: int) -> str:
+    """Deterministic CPU work. Returns a digest that must be identical on every healthy core."""
+    digest = hashlib.sha256()
+    blocks = [hashlib.sha256(seed.to_bytes(8, 'little') + i.to_bytes(8, 'little')).digest() for i in range(4096 * scale)]
+    random_part = b''.join(blocks)
+    text_part = b''.join(b'%d:%s;' % (i * 2654435761 % 1000003, blocks[i % len(blocks)][:6].hex().encode())
+                         for i in range(20000 * scale))
+    for part in (random_part, text_part):
+        packed = zlib.compress(part, 6)
+        if zlib.decompress(packed) != part:
+            raise RuntimeError('zlib round-trip mismatch')
+        digest.update(packed)
+    packed = lzma.compress(text_part[:len(text_part) // 2], preset=1)
+    if lzma.decompress(packed) != text_part[:len(text_part) // 2]:
+        raise RuntimeError('lzma round-trip mismatch')
+    digest.update(packed)
+    modulus = (1 << 2203) - 1  # a Mersenne prime
+    for k in range(6 * scale):
+        digest.update(pow(3 + k, (1 << 1500) + seed + k, modulus).to_bytes(276, 'little'))
+    total = math.fsum(math.sin(i * 0.001) * math.sqrt(i + 1.0) for i in range(60000 * scale))
+    digest.update(repr(total).encode())
+    acc = seed
+    for i in range(200000 * scale):
+        acc = (acc * 6364136223846793005 + i) & 0xFFFFFFFFFFFFFFFF
+        acc ^= acc >> 29
+    digest.update(acc.to_bytes(8, 'little'))
+    return digest.hexdigest()
+
+
+def run_once(config: dict, timeout: float) -> dict:
+    """Run one workload instance in a child process (it inherits the caller's affinity)."""
+    started = time.perf_counter()
+    out_path = None
+    if config['workload'] == 'builtin':
+        argv = [sys.executable, '-I', str(Path(__file__).resolve()), '_builtin',
+                '--seed', str(BUILTIN_SEED), '--scale', str(config['scale'])]
+        cwd = None
+    else:
+        cwd = config.get('cwd') or None
+        if config.get('out'):
+            out_path = Path(cwd or '.') / config['out']
+            out_path.unlink(missing_ok=True)
+        argv = config['cmd'].replace('{out}', config.get('out') or '')
+    try:
+        proc = subprocess.run(argv, cwd=cwd, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return {'status': 'timeout', 'dur': round(time.perf_counter() - started, 3), 'detail': f'no result after {timeout}s'}
+    duration = round(time.perf_counter() - started, 3)
+    stderr = proc.stderr.decode('utf-8', 'replace').strip()
+    if proc.returncode != 0:
+        first = next((line for line in stderr.splitlines() if line.strip()), '')
+        return {'status': 'crash', 'dur': duration, 'rc': proc.returncode, 'detail': first[:200]}
+    if config['workload'] == 'builtin':
+        result_hash = proc.stdout.decode('ascii', 'replace').strip()[:64]
+    elif out_path is not None:
+        result_hash = hashlib.sha256(out_path.read_bytes()).hexdigest() if out_path.exists() else 'missing-output'
+    else:
+        result_hash = hashlib.sha256(proc.stdout).hexdigest()
+    status = 'ok'
+    if config.get('expect') and not result_hash.startswith(config['expect'].lower()):
+        status = 'wrong'
+    return {'status': status, 'dur': duration, 'hash': result_hash}
+
+
+# --------------------------------------------------------------------------- sessions
+
+def session_paths(session_dir: Path) -> dict:
+    return {'state': session_dir / 'state.json', 'events': session_dir / 'events.jsonl',
+            'report': session_dir / 'report.txt', 'report_json': session_dir / 'report.json'}
+
+
+def all_sessions() -> list[Path]:
+    if not SESSIONS_DIR.exists():
+        return []
+    return sorted((p for p in SESSIONS_DIR.iterdir() if (p / 'state.json').exists()), key=lambda p: p.name)
+
+
+def load_state(session_dir: Path) -> dict:
+    with open(session_paths(session_dir)['state'], encoding='utf-8') as stream:
+        return json.load(stream)
+
+
+def save_state(session_dir: Path, state: dict) -> None:
+    state['updated'] = time.time()
+    atomic_write_json(session_paths(session_dir)['state'], state)
+
+
+def pick_session(name: str | None, unfinished: bool = False) -> Path:
+    sessions = all_sessions()
+    if name:
+        path = Path(name) if Path(name).is_dir() else SESSIONS_DIR / name
+        if not (path / 'state.json').exists():
+            raise SystemExit(f'No session named {name}')
+        return path
+    if unfinished:
+        sessions = [s for s in sessions if load_state(s)['phase'] != 'done']
+    if not sessions:
+        raise SystemExit('No unfinished session.' if unfinished else 'No sessions yet. Start one with: coretest.py run')
+    return sessions[-1]
+
+
+def log_event(session_dir: Path, record: dict) -> None:
+    record.setdefault('t', round(time.time(), 3))
+    fsync_append(session_paths(session_dir)['events'], record)
+
+
+def worker_log(session_dir: Path, lp: int) -> Path:
+    return session_dir / f'parallel-lp{lp:02d}.jsonl'
+
+
+def all_run_events(session_dir: Path) -> list[dict]:
+    events = read_jsonl(session_paths(session_dir)['events'])
+    for path in sorted(session_dir.glob('parallel-lp*.jsonl')):
+        events.extend(read_jsonl(path))
+    return events
+
+
+def dangling_starts(events: list[dict]) -> list[dict]:
+    """Run starts that never got a result: the work in progress when the machine went down."""
+    finished = {e['run'] for e in events if e.get('ev') == 'result'}
+    return [e for e in events if e.get('ev') == 'start' and e['run'] not in finished]
+
+
+def recover(session_dir: Path, state: dict, lookup=bugchecks_since) -> list[dict]:
+    """Close runs interrupted by a crash or shutdown and attribute them. Returns the closures."""
+    events = all_run_events(session_dir)
+    open_runs = dangling_starts(events)
+    if not open_runs:
+        return []
+    since = max(e['t'] for e in events)
+    status, detail = classify_interruption(lookup(since))
+    closures = []
+    for start in open_runs:
+        # In the parallel phase every core was busy, so a crash cannot be pinned on one of them.
+        run_status = status if start['phase'] == 'percore' else ('bsod-unattributed' if status == 'bsod' else status)
+        record = {'ev': 'result', 'run': start['run'], 'phase': start['phase'], 'target': start['target'],
+                  'status': run_status, 'detail': detail, 'recovered': True, 't': round(time.time(), 3)}
+        path = worker_log(session_dir, start['lp']) if start['phase'] == 'parallel' else session_paths(session_dir)['events']
+        fsync_append(path, record)
+        closures.append(record)
+    log_event(session_dir, {'ev': 'recovered', 'status': status, 'detail': detail,
+                            'targets': sorted({c['target'] for c in closures})})
+    if status == 'bsod':
+        state['bsod_count'] = state.get('bsod_count', 0) + 1
+        for c in closures:
+            if c['phase'] == 'percore':
+                counts = state.setdefault('bsod_by_target', {})
+                counts[c['target']] = counts.get(c['target'], 0) + 1
+    save_state(session_dir, state)
+    return closures
+
+
+# --------------------------------------------------------------------------- phases
+
+def run_parallel_phase(session_dir: Path, state: dict) -> None:
+    phase = state['parallel']
+    remaining = phase['seconds'] - phase.get('done_seconds', 0)
+    if remaining <= 1:
+        return
+    lps = [lp for core in state['topology'] for lp in core['lps']]
+    print(f'[parallel] {len(lps)} workers, one per logical processor, {remaining / 60:.1f} min remaining')
+    log_event(session_dir, {'ev': 'phase', 'phase': 'parallel', 'action': 'start', 'remaining': remaining})
+    script = str(Path(__file__).resolve())
+    workers = [subprocess.Popen([sys.executable, '-I', script, '_worker', '--session', str(session_dir),
+                                 '--lp', str(lp), '--seconds', str(remaining)],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for lp in lps]
+    base, started, last_print = phase.get('done_seconds', 0), time.time(), 0.0
+    try:
+        while any(w.poll() is None for w in workers):
+            time.sleep(5)
+            phase['done_seconds'] = min(phase['seconds'], base + (time.time() - started))
+            save_state(session_dir, state)
+            if time.time() - last_print >= 60:
+                last_print = time.time()
+                counts = collections.Counter(e['status'] for e in all_run_events(session_dir)
+                                             if e.get('ev') == 'result' and e['phase'] == 'parallel')
+                print(f"[parallel] {phase['done_seconds'] / 60:5.1f}/{phase['seconds'] / 60:.0f} min  "
+                      f"ok={counts['ok']} errors={sum(counts[s] for s in ERROR_STATUSES)}")
+    except KeyboardInterrupt:
+        for w in workers:
+            w.terminate()
+        raise
+    phase['done_seconds'] = phase['seconds']
+    save_state(session_dir, state)
+    log_event(session_dir, {'ev': 'phase', 'phase': 'parallel', 'action': 'end'})
+
+
+def worker_main(args) -> None:
+    session_dir = Path(args.session)
+    state = load_state(session_dir)
+    set_affinity(1 << args.lp)
+    target = next(c['name'] for c in state['topology'] if args.lp in c['lps'])
+    log = worker_log(session_dir, args.lp)
+    deadline = time.time() + args.seconds
+    count = sum(1 for e in read_jsonl(log) if e.get('ev') == 'start')
+    while time.time() < deadline:
+        count += 1
+        run_id = f'par-{args.lp}-{count}'
+        fsync_append(log, {'ev': 'start', 'run': run_id, 'phase': 'parallel', 'target': target, 'lp': args.lp,
+                           't': round(time.time(), 3)})
+        result = run_once(state['config'], state['config']['timeout'])
+        fsync_append(log, {'ev': 'result', 'run': run_id, 'phase': 'parallel', 'target': target, 'lp': args.lp,
+                           't': round(time.time(), 3), **result})
+
+
+def run_percore_phase(session_dir: Path, state: dict) -> None:
+    phase = state['percore']
+    targets = [c for c in state['topology'] if c['kind'] == 'P' or not state['config']['pcores_only']]
+    skip = {t for t, n in state.get('bsod_by_target', {}).items() if n >= MAX_BSOD_PER_TARGET}
+    print(f"[per-core] {len(targets)} cores x {phase['rounds']} rounds, resuming at round {phase['round']}, "
+          f"core #{phase['index']}" + (f"; skipping after repeated blue screens: {', '.join(sorted(skip))}" if skip else ''))
+    log_event(session_dir, {'ev': 'phase', 'phase': 'percore', 'action': 'start', 'round': phase['round']})
+    all_mask = sum(c['mask'] for c in state['topology'])
+    errors = collections.Counter()
+    try:
+        while phase['round'] <= phase['rounds']:
+            while phase['index'] < len(targets):
+                core = targets[phase['index']]
+                if core['name'] not in skip:
+                    run_id = f"pc-{phase['round']}-{core['name']}"
+                    log_event(session_dir, {'ev': 'start', 'run': run_id, 'phase': 'percore', 'target': core['name'],
+                                            'lp': core['lps'][0], 'round': phase['round']})
+                    set_affinity(core['mask'])
+                    result = run_once(state['config'], state['config']['timeout'])
+                    set_affinity(all_mask)
+                    log_event(session_dir, {'ev': 'result', 'run': run_id, 'phase': 'percore',
+                                            'target': core['name'], 'round': phase['round'], **result})
+                    if result['status'] != 'ok':
+                        errors[core['name']] += 1
+                        print(f"[per-core] round {phase['round']} {core['name']}: {result['status'].upper()} "
+                              f"{result.get('detail', '')}")
+                phase['index'] += 1
+                save_state(session_dir, state)
+            if phase['round'] % 10 == 0 or phase['round'] == phase['rounds']:
+                summary = ', '.join(f'{k}={v}' for k, v in sorted(errors.items())) or 'none'
+                print(f"[per-core] round {phase['round']}/{phase['rounds']} done; errors so far: {summary}")
+            phase['round'] += 1
+            phase['index'] = 0
+            save_state(session_dir, state)
+    finally:
+        set_affinity(all_mask)
+    log_event(session_dir, {'ev': 'phase', 'phase': 'percore', 'action': 'end'})
+
+
+def drive(session_dir: Path) -> None:
+    state = load_state(session_dir)
+    closures = recover(session_dir, state)
+    if closures:
+        status = closures[0]['status']
+        print(f"Recovered {len(closures)} interrupted run(s): {closures[0]['detail']}")
+        if state['phase'] == 'percore':
+            print(f"  core under test at the time: {', '.join(sorted({c['target'] for c in closures}))}")
+        if status.startswith('bsod') and state.get('bsod_count', 0) >= MAX_BSOD_PER_SESSION:
+            print(f"Stopping: {state['bsod_count']} blue screens in this session. Reporting what was collected.")
+            state['phase'] = 'done'
+            state['stopped_reason'] = 'too many blue screens'
+            save_state(session_dir, state)
+    try:
+        if state['phase'] == 'parallel':
+            if state['parallel']['seconds'] > 0:
+                run_parallel_phase(session_dir, state)
+            state['phase'] = 'percore'
+            save_state(session_dir, state)
+        if state['phase'] == 'percore':
+            if state['percore']['rounds'] > 0:
+                run_percore_phase(session_dir, state)
+            state['phase'] = 'done'
+            save_state(session_dir, state)
+    except KeyboardInterrupt:
+        print('\nPaused. Continue later with: python coretest.py resume')
+        return
+    print()
+    print(write_report(session_dir))
+    if STARTUP_FILE.exists() and str(session_dir) in STARTUP_FILE.read_text(errors='replace'):
+        STARTUP_FILE.unlink()
+        print('Automatic resume removed (session finished).')
+
+
+# --------------------------------------------------------------------------- analysis
+
+def binomial_tail(k: int, n: int, p: float) -> float:
+    """P(X >= k) for X ~ Binomial(n, p)."""
+    if k <= 0:
+        return 1.0
+    if p <= 0:
+        return 0.0
+    return min(1.0, sum(math.comb(n, i) * p ** i * (1 - p) ** (n - i) for i in range(k, n + 1)))
+
+
+def analyze(events: list[dict], topology: list[dict]) -> dict:
+    results = [e for e in events if e.get('ev') == 'result']
+    good_hashes = collections.Counter(e['hash'] for e in results if e.get('status') == 'ok' and e.get('hash'))
+    reference = None
+    if good_hashes:
+        top, count = good_hashes.most_common(1)[0]
+        if count > sum(good_hashes.values()) / 2:
+            reference = top
+    for e in results:  # silent errors: finished normally but produced a different answer
+        if e.get('status') == 'ok' and reference and e.get('hash') and e['hash'] != reference:
+            e['status'] = 'wrong'
+            e['detail'] = f"result {e['hash'][:12]} differs from majority {reference[:12]}"
+    names = [c['name'] for c in topology]
+    kinds = {c['name']: c['kind'] for c in topology}
+    phases = {}
+    for phase in ('parallel', 'percore'):
+        rows = {}
+        for name in names:
+            mine = [e for e in results if e['phase'] == phase and e['target'] == name]
+            statuses = collections.Counter(e['status'] for e in mine)
+            durations = [e['dur'] for e in mine if e.get('status') == 'ok' and e.get('dur')]
+            rows[name] = {'kind': kinds[name], 'runs': len(mine), 'ok': statuses['ok'],
+                          'errors': sum(statuses[s] for s in ERROR_STATUSES),
+                          **{s: statuses[s] for s in ERROR_STATUSES + ('reset', 'interrupted', 'bsod-unattributed')},
+                          'median_dur': statistics.median(durations) if durations else None,
+                          'details': [e.get('detail', '') for e in mine if e['status'] in ERROR_STATUSES][:5]}
+        for kind in ('P', 'E'):
+            medians = [r['median_dur'] for r in rows.values() if r['kind'] == kind and r['median_dur']]
+            class_median = statistics.median(medians) if medians else None
+            for r in rows.values():
+                if r['kind'] == kind and r['median_dur'] and class_median:
+                    r['rel_speed'] = round(class_median / r['median_dur'], 3)
+        total_runs = sum(r['runs'] for r in rows.values())
+        total_errors = sum(r['errors'] for r in rows.values())
+        flagged = []
+        for name, r in rows.items():
+            if r['errors'] < 2 or not r['runs']:
+                continue
+            other_runs = total_runs - r['runs']
+            other_errors = total_errors - r['errors']
+            baseline = max(other_errors, 0.5) / max(other_runs, 1)  # never assume a perfect rest
+            r['p_value'] = binomial_tail(r['errors'], r['runs'], baseline)
+            if r['p_value'] < 0.01:
+                flagged.append(name)
+        phases[phase] = {'rows': rows, 'runs': total_runs, 'errors': total_errors,
+                         'unattributed_bsod': sum(r['bsod-unattributed'] for r in rows.values()),
+                         'resets': sum(r['reset'] for r in rows.values()),
+                         'flagged': sorted(flagged, key=lambda n: -rows[n]['errors'])}
+    return {'reference': reference, 'phases': phases}
+
+
+def cpu_model(info: dict) -> str | None:
+    match = re.search(r'i[3579]-(\d{4,5}[A-Z]{0,2})', info.get('cpu', ''))
+    return match.group(1) if match else None
+
+
+def is_raptor_lake(info: dict) -> bool:
+    model = cpu_model(info) or ''
+    return bool(re.match(r'1[34]\d{3}', model))
+
+
+def recommendations(analysis: dict, info: dict, topology: list[dict]) -> list[str]:
+    par, per = analysis['phases']['parallel'], analysis['phases']['percore']
+    model = cpu_model(info)
+    max_ratio = MAX_TURBO.get(model or '')
+    raptor = is_raptor_lake(info)
+    advice = []
+    flagged = per['flagged']
+    p_flagged = [n for n in flagged if n.startswith('P')]
+    e_flagged = [n for n in flagged if n.startswith('E')]
+    errors_any = par['errors'] + per['errors'] + par['unattributed_bsod']
+    if errors_any == 0 and par['resets'] + per['resets'] == 0:
+        advice.append('No errors in either phase. This workload did not expose a fault; if Windows still crashes, '
+                      'run longer (more rounds) or use a workload closer to what crashes (--workload cmd).')
+    if 0 < per['errors'] and not flagged:
+        advice.append(f"Per-core phase had {per['errors']} error(s) but no core stands out statistically. "
+                      'Run more rounds (for example --rounds 200 --pcores-only) before changing anything.')
+    for name in p_flagged:
+        r = per['rows'][name]
+        core = next(c for c in topology if c['name'] == name)
+        cap = f'{max_ratio - 5} ({(max_ratio - 5) / 10:.1f} GHz)' if max_ratio else '5 bins (500 MHz) below its maximum'
+        cap2 = f'{max_ratio - 7}' if max_ratio else '7 bins below its maximum'
+        advice.append(
+            f"{name} (Windows logical CPUs {','.join(map(str, core['lps']))}) is faulty: {r['errors']} errors in "
+            f"{r['runs']} single-core runs (p={r['p_value']:.1e}). Fix in order, re-testing after each step with "
+            f"`coretest.py run --pcores-only --parallel-minutes 0`:\n"
+            f"     1. Cap its ratio: BIOS > Ai Tweaker > Performance Core Ratio = By Specific Core > "
+            f"P-Core {core['index']} = {cap}. Leave the other cores on Auto.\n"
+            f"     2. If errors continue, lower it to {cap2}.\n"
+            f"     3. If they still continue, disable it: Advanced > CPU Configuration > Per P-Core Control > "
+            f"P-Core {core['index']} = Disabled.\n"
+            f"     BIOS core numbers usually match Windows' order, but check: after the cap, this core's speed in the "
+            f"report should drop by about {5 / (max_ratio or 58) * 100:.0f}%. If a different core slows down, move the cap.")
+    for name in e_flagged:
+        core = next(c for c in topology if c['name'] == name)
+        advice.append(
+            f"{name} (logical CPU {core['lps'][0]}) is faulty. E-cores come in clusters of four (this one is probably "
+            f"in cluster {core['index'] // 4}). Lower the E-core ratio by 2-3 bins, or disable that cluster "
+            '(Advanced > CPU Configuration > Per E-Core Control).')
+    if len(flagged) > 2:
+        advice.append(f"{len(flagged)} cores show errors. That points to something they share (ring bus, L3 cache, "
+                      'memory controller) rather than one bad core: disabling cores will not help. '
+                      'Run memory at stock (XMP off), lower the ring/cache ratio by 2-3, and test RAM with Memtest86+.')
+    if par['errors'] and not per['errors']:
+        advice.append(f"Errors appeared only under full load ({par['errors']} in the parallel phase). Suspect power or "
+                      'heat: use the Intel Default Settings power profile, check CPU temperatures (should stay under '
+                      '~95 C), and consider capping the all-core ratio 1-2 bins lower.')
+    if par['unattributed_bsod']:
+        advice.append('Windows crashed during the parallel phase, where every core was busy, so the crash cannot be '
+                      'pinned on one core. Treat it as a full-load instability (see power/heat advice).')
+    if par['resets'] + per['resets']:
+        advice.append('The PC restarted without a bugcheck during testing (a hard hang, reset or power cut). '
+                      'If you did not cause it, treat it as a crash.')
+    if errors_any and raptor:
+        microcode = info.get('microcode')
+        mc = f'{microcode:#x}' if isinstance(microcode, int) else 'unknown'
+        ok = isinstance(microcode, int) and microcode >= 0x12B
+        advice.append(
+            f"Voltage: this is a 13th/14th-gen Core CPU, whose cores degrade at high boost voltage. Microcode is {mc}"
+            + (' (0x12B or newer, which caps voltage at 1.55 V: good).' if ok else
+               ' - update the BIOS to get microcode 0x12B or newer, which caps the voltage.')
+            + ' Optionally set IA VR Voltage Limit to 1500 mV in the BIOS. Do NOT undervolt (negative offset or a '
+              'lower AC load line) while errors persist: a degraded core needs more voltage at a given clock, not '
+              'less, so undervolting makes it worse. Lowering the ratio is what safely lowers its voltage.')
+        advice.append('A degraded 13th/14th-gen CPU is covered by Intel\'s extended 5-year warranty. Caps and disabled '
+                      'cores are workarounds; the damage usually worsens, so an RMA is the real fix.')
+    if errors_any and any((m or 0) > 5600 for m in info.get('ram_mts') or []):
+        advice.append(f"RAM runs at {max(info['ram_mts'])} MT/s (XMP/overclock). Re-test with XMP off to rule it out.")
+    return advice
+
+
+def format_report(session_dir: Path, state: dict, analysis: dict, info: dict, compare: dict | None = None) -> str:
+    lines = [f"CPU core stability report - session {session_dir.name}",
+             f"CPU: {info.get('cpu', '?')} | board: {info.get('board', '?')} | BIOS {info.get('bios', '?')} | "
+             f"microcode {info['microcode']:#x}" if isinstance(info.get('microcode'), int) else
+             f"CPU: {info.get('cpu', '?')}",
+             f"RAM: {info.get('ram_gb', '?')} GB at {info.get('ram_mts')} MT/s | blue screens in the last 14 days: "
+             f"{info.get('bugchecks_14d', '?')}",
+             f"Workload: {state['config']['workload']} | blue screens during this session: {state.get('bsod_count', 0)}"
+             + (f" | stopped early: {state['stopped_reason']}" if state.get('stopped_reason') else ''), '']
+    titles = {'parallel': 'Phase 1 - parallel (all cores busy)', 'percore': 'Phase 2 - one core at a time'}
+    for phase in ('parallel', 'percore'):
+        p = analysis['phases'][phase]
+        lines.append(f"{titles[phase]}: {p['runs']} runs, {p['errors']} errors"
+                     + (f", flagged: {', '.join(p['flagged'])}" if p['flagged'] else ''))
+        if not p['runs']:
+            lines.append('  (not run)')
+            lines.append('')
+            continue
+        lines.append(f"  {'core':<5}{'runs':>6}{'ok':>6}{'crash':>7}{'wrong':>7}{'tmout':>7}{'bsod':>6}"
+                     f"{'speed':>8}  notes")
+        for name, r in p['rows'].items():
+            if not r['runs']:
+                continue
+            note = ' <-- FAULTY' if name in p['flagged'] else ''
+            if compare and name in compare['phases'][phase]['rows']:
+                old = compare['phases'][phase]['rows'][name]
+                if old.get('median_dur') and r.get('median_dur'):
+                    note += f"  speed vs before {old['median_dur'] / r['median_dur'] * 100 - 100:+.0f}%"
+                note += f"  errors before {old['errors']}/{old['runs']}"
+            speed = f"{r['rel_speed'] * 100:.0f}%" if r.get('rel_speed') else '-'
+            lines.append(f"  {name:<5}{r['runs']:>6}{r['ok']:>6}{r['crash']:>7}{r['wrong']:>7}{r['timeout']:>7}"
+                         f"{r['bsod']:>6}{speed:>8}{note}")
+            for detail in r['details'][:3]:
+                lines.append(f"        - {detail}")
+        lines.append('')
+    lines.append('Speed is relative to the median of the same core type (100% = typical). '
+                 'A capped core shows a lower figure.')
+    lines.append('')
+    lines.append('Recommendations:')
+    for i, item in enumerate(recommendations(analysis, info, state['topology']), 1):
+        lines.append(f'  {i}. {item}')
+    return '\n'.join(lines)
+
+
+def write_report(session_dir: Path, compare_dir: Path | None = None) -> str:
+    state = load_state(session_dir)
+    analysis = analyze(all_run_events(session_dir), state['topology'])
+    compare = analyze(all_run_events(compare_dir), load_state(compare_dir)['topology']) if compare_dir else None
+    text = format_report(session_dir, state, analysis, state.get('system', {}), compare)
+    paths = session_paths(session_dir)
+    paths['report'].write_text(text + '\n', encoding='utf-8')
+    atomic_write_json(paths['report_json'], {'analysis': analysis, 'system': state.get('system', {}),
+                                             'recommendations': recommendations(analysis, state.get('system', {}),
+                                                                                state['topology'])})
+    return text + f'\n\nSaved: {paths["report"]}'
+
+
+# --------------------------------------------------------------------------- commands
+
+def cmd_run(args) -> None:
+    if args.workload == 'cmd' and not args.cmd:
+        raise SystemExit('--workload cmd needs --cmd')
+    unfinished = [s for s in all_sessions() if load_state(s)['phase'] != 'done']
+    if unfinished and not args.new:
+        raise SystemExit(f'Session {unfinished[-1].name} is unfinished. Continue it with `coretest.py resume`, '
+                         'or pass --new to start another.')
+    topology = cpu_topology()
+    session_dir = SESSIONS_DIR / time.strftime('%Y%m%d-%H%M%S')
+    session_dir.mkdir(parents=True, exist_ok=False)
+    print('Collecting system information...')
+    info = system_info()
+    config = {'workload': args.workload, 'cmd': args.cmd, 'cwd': str(Path(args.cwd).resolve()) if args.cwd else None,
+              'out': args.out, 'expect': args.expect, 'timeout': args.timeout, 'scale': args.scale,
+              'pcores_only': args.pcores_only}
+    state = {'version': VERSION, 'created': time.time(), 'phase': 'parallel', 'config': config,
+             'topology': topology, 'system': info,
+             'parallel': {'seconds': args.parallel_minutes * 60, 'done_seconds': 0},
+             'percore': {'rounds': args.rounds, 'round': 1, 'index': 0},
+             'bsod_count': 0, 'bsod_by_target': {}}
+    save_state(session_dir, state)
+    log_event(session_dir, {'ev': 'session', 'action': 'created', 'config': config})
+    p = sum(1 for c in topology if c['kind'] == 'P')
+    e = len(topology) - p
+    print(f"Session {session_dir.name}: {info.get('cpu', 'CPU')} - {p} P-cores, {e} E-cores, "
+          f"{sum(len(c['lps']) for c in topology)} logical processors")
+    print(f'Logs: {session_dir}')
+    if args.autoresume:
+        install_autoresume(session_dir)
+    drive(session_dir)
+
+
+def cmd_resume(args) -> None:
+    session_dir = pick_session(args.session, unfinished=True)
+    if args.delay:
+        print(f'Resuming session {session_dir.name} in {args.delay} s (Ctrl+C to cancel)...')
+        try:
+            time.sleep(args.delay)
+        except KeyboardInterrupt:
+            print('Cancelled.')
+            return
+    print(f'Resuming session {session_dir.name}')
+    drive(session_dir)
+
+
+def cmd_status(args) -> None:
+    session_dir = pick_session(args.session)
+    state = load_state(session_dir)
+    events = all_run_events(session_dir)
+    open_runs = dangling_starts(events)
+    counts = collections.Counter((e['phase'], e['status']) for e in events if e.get('ev') == 'result')
+    print(f"Session {session_dir.name}: phase={state['phase']}  blue screens={state.get('bsod_count', 0)}")
+    par = state['parallel']
+    print(f"  parallel: {par.get('done_seconds', 0) / 60:.1f}/{par['seconds'] / 60:.0f} min, "
+          f"ok={counts[('parallel', 'ok')]} errors={sum(counts[('parallel', s)] for s in ERROR_STATUSES)}")
+    per = state['percore']
+    print(f"  per-core: round {min(per['round'], per['rounds'])}/{per['rounds']}, "
+          f"ok={counts[('percore', 'ok')]} errors={sum(counts[('percore', s)] for s in ERROR_STATUSES)}")
+    if open_runs and state['phase'] != 'done':
+        print(f"  {len(open_runs)} run(s) in progress or interrupted: {', '.join(sorted({o['target'] for o in open_runs}))}")
+
+
+def cmd_report(args) -> None:
+    session_dir = pick_session(args.session)
+    compare_dir = pick_session(args.compare) if args.compare else None
+    print(write_report(session_dir, compare_dir))
+
+
+def cmd_list(args) -> None:
+    for s in all_sessions():
+        state = load_state(s)
+        print(f"{s.name}  phase={state['phase']:<9} workload={state['config']['workload']}  "
+              f"blue screens={state.get('bsod_count', 0)}")
+
+
+def install_autoresume(session_dir: Path) -> None:
+    STARTUP_FILE.parent.mkdir(parents=True, exist_ok=True)
+    STARTUP_FILE.write_text(
+        '@echo off\r\nrem Created by cpu-coretest; removed automatically when the session finishes.\r\n'
+        f'title cpu-coretest resume\r\n"{sys.executable}" "{Path(__file__).resolve()}" resume '
+        f'--session "{session_dir}" --delay 60\r\npause\r\n', encoding='ascii')
+    print(f'Automatic resume on: {STARTUP_FILE}')
+
+
+def cmd_autoresume(args) -> None:
+    if args.action == 'off':
+        if STARTUP_FILE.exists():
+            STARTUP_FILE.unlink()
+        print('Automatic resume off.')
+        return
+    install_autoresume(pick_session(args.session, unfinished=True))
+
+
+def main(argv=None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest='command', required=True)
+    run = sub.add_parser('run', help='start a new session')
+    run.add_argument('--parallel-minutes', type=float, default=10, help='phase 1 length (0 skips it)')
+    run.add_argument('--rounds', type=int, default=50, help='phase 2 rounds per core (0 skips it)')
+    run.add_argument('--pcores-only', action='store_true', help='phase 2 tests P-cores only')
+    run.add_argument('--workload', choices=('builtin', 'cmd'), default='builtin')
+    run.add_argument('--cmd', help='command line for --workload cmd; {out} is replaced by --out')
+    run.add_argument('--cwd', help='working directory for --cmd')
+    run.add_argument('--out', help='output file of --cmd to hash (relative to --cwd)')
+    run.add_argument('--expect', help='known-good result hash prefix (otherwise the majority result is used)')
+    run.add_argument('--timeout', type=float, default=120, help='seconds before a run counts as hung')
+    run.add_argument('--scale', type=int, default=8, help='builtin workload size (8 is about 1 s on a fast core)')
+    run.add_argument('--autoresume', action='store_true', help='also resume automatically at logon after a crash')
+    run.add_argument('--new', action='store_true', help='start even if another session is unfinished')
+    run.set_defaults(func=cmd_run)
+    resume = sub.add_parser('resume', help='continue the latest unfinished session')
+    resume.add_argument('--session')
+    resume.add_argument('--delay', type=int, default=0, help='wait this many seconds first')
+    resume.set_defaults(func=cmd_resume)
+    for name, func in (('status', cmd_status), ('report', cmd_report)):
+        p = sub.add_parser(name)
+        p.add_argument('--session')
+        if name == 'report':
+            p.add_argument('--compare', help='earlier session to compare against (shows speed and error changes)')
+        p.set_defaults(func=func)
+    sub.add_parser('list').set_defaults(func=cmd_list)
+    auto = sub.add_parser('autoresume', help='resume automatically at logon (Startup folder, no admin)')
+    auto.add_argument('action', choices=('on', 'off'))
+    auto.add_argument('--session')
+    auto.set_defaults(func=cmd_autoresume)
+    worker = sub.add_parser('_worker')
+    worker.add_argument('--session', required=True)
+    worker.add_argument('--lp', type=int, required=True)
+    worker.add_argument('--seconds', type=float, required=True)
+    worker.set_defaults(func=worker_main)
+    builtin = sub.add_parser('_builtin')
+    builtin.add_argument('--seed', type=int, default=BUILTIN_SEED)
+    builtin.add_argument('--scale', type=int, default=1)
+    builtin.set_defaults(func=lambda a: print(builtin_workload(a.seed, a.scale)))
+    args = parser.parse_args(argv)
+    if sys.platform != 'win32' and args.command not in ('_builtin', 'report', 'list', 'status'):
+        raise SystemExit('Windows only.')
+    args.func(args)
+
+
+if __name__ == '__main__':
+    main()

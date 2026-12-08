@@ -1,0 +1,147 @@
+"""Unit tests for the analysis, recovery and recommendation logic (no hardware needed)."""
+import tempfile
+import unittest
+from pathlib import Path
+
+import coretest
+
+TOPOLOGY = ([{'name': f'P{i}', 'kind': 'P', 'index': i, 'win_core': 2 * i, 'lps': [2 * i, 2 * i + 1],
+              'mask': 3 << (2 * i)} for i in range(8)] +
+            [{'name': f'E{i}', 'kind': 'E', 'index': i, 'win_core': 16 + i, 'lps': [16 + i],
+              'mask': 1 << (16 + i)} for i in range(16)])
+INFO = {'cpu': 'Intel(R) Core(TM) i9-14900K', 'microcode': 0x133, 'ram_mts': [4800, 4800]}
+GOOD = 'a' * 64
+
+
+def results(phase, target, ok, crash=0, wrong=0, dur=1.0):
+    out = []
+    for i in range(ok):
+        out.append({'ev': 'result', 'run': f'{phase}-{target}-ok{i}', 'phase': phase, 'target': target,
+                    'status': 'ok', 'hash': GOOD, 'dur': dur})
+    for i in range(crash):
+        out.append({'ev': 'result', 'run': f'{phase}-{target}-c{i}', 'phase': phase, 'target': target,
+                    'status': 'crash', 'detail': 'internal compiler error'})
+    for i in range(wrong):
+        out.append({'ev': 'result', 'run': f'{phase}-{target}-w{i}', 'phase': phase, 'target': target,
+                    'status': 'ok', 'hash': 'b' * 64, 'dur': dur})
+    return out
+
+
+class AnalysisTests(unittest.TestCase):
+    def test_single_faulty_pcore_is_flagged_with_ratio_advice(self):
+        events = []
+        for core in TOPOLOGY:
+            bad = core['name'] == 'P4'
+            events += results('percore', core['name'], 196 if bad else 200, crash=4 if bad else 0)
+        analysis = coretest.analyze(events, TOPOLOGY)
+        self.assertEqual(analysis['phases']['percore']['flagged'], ['P4'])
+        advice = '\n'.join(coretest.recommendations(analysis, INFO, TOPOLOGY))
+        self.assertIn('P-Core 4 = 55 (5.5 GHz)', advice)
+        self.assertIn('Per P-Core Control', advice)
+        self.assertIn('Do NOT undervolt', advice)
+        self.assertIn('0x133', advice)
+        self.assertIn('warranty', advice)
+
+    def test_silent_wrong_results_are_found_by_majority(self):
+        events = results('percore', 'P0', 50) + results('percore', 'P1', 47, wrong=3)
+        analysis = coretest.analyze(events, TOPOLOGY)
+        rows = analysis['phases']['percore']['rows']
+        self.assertEqual(analysis['reference'], GOOD)
+        self.assertEqual(rows['P1']['wrong'], 3)
+        self.assertEqual(rows['P0']['errors'], 0)
+
+    def test_spread_errors_point_at_shared_resources(self):
+        events = []
+        for core in TOPOLOGY[:8]:
+            events += results('percore', core['name'], 40, crash=5)
+        analysis = coretest.analyze(events, TOPOLOGY)
+        advice = '\n'.join(coretest.recommendations(analysis, INFO, TOPOLOGY))
+        self.assertTrue('no core stands out' in advice or 'something they share' in advice)
+        self.assertNotIn('P-Core 4 = 55', advice)
+
+    def test_clean_run_says_no_fault(self):
+        events = [e for core in TOPOLOGY for e in results('percore', core['name'], 20)]
+        analysis = coretest.analyze(events, TOPOLOGY)
+        advice = coretest.recommendations(analysis, INFO, TOPOLOGY)
+        self.assertEqual(len(advice), 1)
+        self.assertIn('No errors', advice[0])
+
+    def test_parallel_only_errors_get_power_advice(self):
+        events = results('parallel', 'P2', 300, crash=3) + results('percore', 'P2', 50)
+        analysis = coretest.analyze(events, TOPOLOGY)
+        advice = '\n'.join(coretest.recommendations(analysis, INFO, TOPOLOGY))
+        self.assertIn('only under full load', advice)
+
+    def test_capped_core_shows_lower_speed(self):
+        events = [e for core in TOPOLOGY[:8]
+                  for e in results('percore', core['name'], 10, dur=1.09 if core['name'] == 'P4' else 1.0)]
+        rows = coretest.analyze(events, TOPOLOGY)['phases']['percore']['rows']
+        self.assertLess(rows['P4']['rel_speed'], 0.95)
+        self.assertEqual(rows['P0']['rel_speed'], 1.0)
+
+    def test_binomial_tail(self):
+        self.assertAlmostEqual(coretest.binomial_tail(1, 1, 0.5), 0.5)
+        self.assertEqual(coretest.binomial_tail(0, 10, 0.1), 1.0)
+        self.assertLess(coretest.binomial_tail(4, 37, 0.002), 1e-5)
+
+
+class InterruptionTests(unittest.TestCase):
+    def test_bugcheck_wins(self):
+        status, detail = coretest.classify_interruption([{'id': 41, 'code': '0'}, {'id': 1001, 'code': '0x0000003b'}])
+        self.assertEqual((status, detail), ('bsod', 'bugcheck 0x0000003b'))
+
+    def test_power_button_is_not_a_crash(self):
+        status, _ = coretest.classify_interruption([{'id': 41, 'code': '0', 'power_button': '134411788225449296'}])
+        self.assertEqual(status, 'interrupted')
+
+    def test_reset_without_bugcheck(self):
+        status, _ = coretest.classify_interruption([{'id': 41, 'code': '0', 'power_button': '0'}])
+        self.assertEqual(status, 'reset')
+
+    def test_nothing_logged_means_normal_stop(self):
+        self.assertEqual(coretest.classify_interruption([])[0], 'interrupted')
+
+
+class RecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.state = {'phase': 'percore', 'bsod_count': 0, 'bsod_by_target': {}, 'topology': TOPOLOGY}
+        coretest.save_state(self.dir, self.state)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_percore_bsod_is_charged_to_the_core_under_test(self):
+        log = coretest.session_paths(self.dir)['events']
+        coretest.fsync_append(log, {'ev': 'start', 'run': 'pc-1-P3', 'phase': 'percore', 'target': 'P3', 'lp': 6, 't': 100.0})
+        closures = coretest.recover(self.dir, self.state, lookup=lambda since: [{'id': 1001, 'code': '0x3b'}])
+        self.assertEqual([(c['target'], c['status']) for c in closures], [('P3', 'bsod')])
+        self.assertEqual(self.state['bsod_count'], 1)
+        self.assertEqual(self.state['bsod_by_target'], {'P3': 1})
+        self.assertEqual(coretest.dangling_starts(coretest.all_run_events(self.dir)), [])
+        analysis = coretest.analyze(coretest.all_run_events(self.dir), TOPOLOGY)
+        self.assertEqual(analysis['phases']['percore']['rows']['P3']['bsod'], 1)
+
+    def test_parallel_bsod_is_not_charged_to_any_core(self):
+        for lp in (0, 16):
+            coretest.fsync_append(coretest.worker_log(self.dir, lp),
+                                  {'ev': 'start', 'run': f'par-{lp}-1', 'phase': 'parallel',
+                                   'target': 'P0' if lp == 0 else 'E0', 'lp': lp, 't': 50.0})
+        closures = coretest.recover(self.dir, self.state, lookup=lambda since: [{'id': 1001, 'code': '0x50'}])
+        self.assertEqual({c['status'] for c in closures}, {'bsod-unattributed'})
+        self.assertEqual(self.state['bsod_by_target'], {})
+        analysis = coretest.analyze(coretest.all_run_events(self.dir), TOPOLOGY)
+        self.assertEqual(analysis['phases']['parallel']['errors'], 0)
+        self.assertEqual(analysis['phases']['parallel']['unattributed_bsod'], 2)
+
+    def test_torn_last_line_is_ignored(self):
+        log = coretest.session_paths(self.dir)['events']
+        coretest.fsync_append(log, {'ev': 'start', 'run': 'pc-1-P0', 'phase': 'percore', 'target': 'P0', 'lp': 0, 't': 1.0})
+        with open(log, 'a', encoding='utf-8') as stream:
+            stream.write('{"ev":"result","run":"pc-1-P')
+        self.assertEqual(len(coretest.read_jsonl(log)), 1)
+
+
+if __name__ == '__main__':
+    unittest.main()
