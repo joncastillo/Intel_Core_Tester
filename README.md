@@ -81,51 +81,32 @@ Options, if you need them:
 
 ## Test Steps
 
-1. It runs the job once first. If it cannot run, it stops there and records
-   nothing.
-2. It reads the CPU layout from Windows, splits it into P-cores and E-cores,
-   and records the CPU, board, BIOS, microcode, RAM speed and recent blue
-   screens. Everything goes into a session folder under
-   `%LOCALAPPDATA%\cpu-coretest\sessions\`.
-   It also measures each core's top speed under a one-core load (about 30
-   seconds). That shows any speed cap the BIOS applies, and whether it is on
-   one core or all of them. Power and voltage limits cannot be read from
-   Windows, so they are not shown.
-3. All-core phase (10 minutes, `--parallel-minutes`): one worker per logical
-   processor, each locked to its own processor, running the job in a loop.
-4. One-core phase (50 rounds, `--rounds`, `--pcores-only` to skip E-cores):
-   the job is locked to one core (both threads of a P-core, or one E-core),
-   run once, then the next core, round after round.
-5. Each run is a separate process. A start line is flushed to disk first, then
-   the result: ok, crash, or timeout (120 s, `--timeout`), with the run time.
-6. The job always gives the same answer on a healthy core, so the most common
-   answer is taken as correct and any other answer is marked wrong.
-7. Before testing, it adds a small file to your Startup folder so that after a
-   crash the test continues 60 seconds after you log in (Ctrl+C cancels). The
-   file removes itself when the test finishes. The unfinished run is checked
-   against the Windows event log: a blue screen in the one-core phase counts
-   against that core, a power-off does not count. A core that causes two blue
-   screens is skipped, and the session stops after three.
-8. A core is flagged faulty when it has at least two errors and a binomial
-   test puts the chance of that many errors below 1% at the rest of the chip's
-   error rate. Each core's speed is also compared with others of its type, so
-   a core capped in the BIOS shows up as slower.
-9. The report is printed and saved in the session folder. For one faulty P-core it
-   suggests capping that core about 5 ratio steps lower (55 on an i9-14900K),
-   then 2 more, then disabling it. On ASUS boards such as the ROG Strix
-   Z790-I, it gives the exact settings:
-   - Ai Tweaker: leave Performance Core Ratio on Auto.
-   - Under Specific Performance Core, for Performance Core4 (if P4 failed):
-     set Specific Ratio Limit to 55 and leave Specific Voltage on Auto. Auto
-     lowers the voltage to match the lower ratio.
-   - To disable the core: Advanced > CPU Configuration > Per P-Core Control.
-   It also checks for microcode 0x12B or newer, warns against undervolting while
-   errors continue, and points to RAM, ring or power settings when the errors
-   are spread across cores. A separate `intel-support-report.txt` holds the
-   facts only, without tuning advice, for an Intel support request.
-10. When you run it again after a BIOS change, the report compares each core
-    with your previous test of the same job: its speed (a capped core is
-    slower) and its errors before and after.
+1. **Check.** It runs the test job once. If that fails, it stops before
+   recording anything.
+2. **Look at the PC.** It notes the CPU, motherboard, BIOS version, memory
+   speed and recent blue screens. Then it runs each core on its own for a
+   moment to see how fast the BIOS lets it go, so any speed cap shows up.
+3. **All cores together** (10 minutes). Every core runs the job at the same
+   time. This heats the chip and draws the most power.
+4. **One core at a time** (50 rounds). The job runs on one core, then the
+   next, until every core has had a turn, 50 times over. A core working alone
+   boosts to its highest speed and voltage, which is where worn cores fail.
+5. **Check every result.** The job is a fixed calculation, so every healthy
+   core gets exactly the same result. A run fails if it crashes, hangs for 2
+   minutes, or finishes with a different result. That last kind is the
+   sneakiest: the core made a mistake and nothing visibly went wrong.
+6. **Survive crashes.** Each result is saved the moment the run ends. If the
+   PC blue-screens, the test carries on after you log back in, and the crash
+   counts against the core that was running. A core that causes two blue
+   screens is skipped; after three in total the test stops and reports.
+7. **Find the bad core.** A core is marked as failing only when it fails far
+   more often than the others, so one random glitch never blames a good core.
+8. **Report.** `report.txt` says what was found and what to change in the
+   BIOS, step by step. `intel-support-report.txt` holds just the facts, for a
+   warranty claim.
+9. **Re-test.** After a BIOS change, run it again. The new report compares
+   each core with last time, so you can see the failures stop and the capped
+   core slow down.
 
 Advanced: to test with a program you know crashes, add
 `--workload cmd --cmd "<full command line>"` (see `python coretest.py run --help`).
