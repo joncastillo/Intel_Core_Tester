@@ -81,32 +81,23 @@ Options, if you need them:
 
 ## Test Steps
 
-1. **Check.** It runs the test job once. If that fails, it stops before
-   recording anything.
-2. **Look at the PC.** It notes the CPU, motherboard, BIOS version, memory
-   speed and recent blue screens. Then it runs each core on its own for a
-   moment to see how fast the BIOS lets it go, so any speed cap shows up.
-3. **All cores together** (10 minutes). Every core runs the job at the same
-   time. This heats the chip and draws the most power.
-4. **One core at a time** (50 rounds). The job runs on one core, then the
-   next, until every core has had a turn, 50 times over. A core working alone
-   boosts to its highest speed and voltage, which is where worn cores fail.
-5. **Check every result.** The job is a fixed calculation, so every healthy
-   core gets exactly the same result. A run fails if it crashes, hangs for 2
-   minutes, or finishes with a different result. That last kind is the
-   sneakiest: the core made a mistake and nothing visibly went wrong.
-6. **Survive crashes.** Each result is saved the moment the run ends. If the
-   PC blue-screens, the test carries on after you log back in, and the crash
-   counts against the core that was running. A core that causes two blue
-   screens is skipped; after three in total the test stops and reports.
-7. **Find the bad core.** A core is marked as failing only when it fails far
-   more often than the others, so one random glitch never blames a good core.
-8. **Report.** `report.txt` says what was found and what to change in the
-   BIOS, step by step. `intel-support-report.txt` holds just the facts, for a
-   warranty claim.
-9. **Re-test.** After a BIOS change, run it again. The new report compares
-   each core with last time, so you can see the failures stop and the capped
-   core slow down.
+1. Runs the job once to make sure it works.
+2. Records your CPU, board, BIOS, memory speed and recent blue screens, and
+   checks how fast the BIOS lets each core run.
+3. Runs the job on all cores at once for 10 minutes.
+4. Runs it on one core at a time, 50 rounds over every core. A core on its
+   own boosts higher than when they're all busy, and that's usually where a
+   worn core fails.
+5. Every run should give the same result. A run fails if it crashes, hangs,
+   or comes back with a different result.
+6. If the PC blue-screens, log back in and it carries on. The crash counts
+   against the core it was testing. A core that causes two blue screens gets
+   skipped, and three in total stops the test.
+7. A core is only flagged if it fails a lot more than the others.
+8. Writes `report.txt` (what it found and what to change in the BIOS) and
+   `intel-support-report.txt` (for a warranty claim).
+9. Run it again after changing the BIOS and the report compares against the
+   last run.
 
 Advanced: to test with a program you know crashes, add
 `--workload cmd --cmd "<full command line>"` (see `python coretest.py run --help`).
