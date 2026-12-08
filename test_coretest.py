@@ -85,6 +85,34 @@ class AnalysisTests(unittest.TestCase):
         self.assertLess(coretest.binomial_tail(4, 37, 0.002), 1e-5)
 
 
+class SupportReportTests(unittest.TestCase):
+    def test_support_report_names_the_core_tests_and_repo(self):
+        events = []
+        for core in TOPOLOGY[:8]:
+            bad = core['name'] == 'P4'
+            for e in results('percore', core['name'], 196 if bad else 200, crash=4 if bad else 0):
+                events.append({**e, 'round': 1, 't': 1796700000.0})
+        events.append({'ev': 'result', 'run': 'pc-9-P4', 'phase': 'percore', 'target': 'P4', 'round': 9,
+                       'status': 'bsod', 'detail': 'bugcheck 0x0000003b', 't': 1796700100.0})
+        state = {'created': 1796690000.0, 'topology': TOPOLOGY,
+                 'config': {'workload': 'builtin', 'timeout': 120, 'cmd': None},
+                 'parallel': {'seconds': 600, 'done_seconds': 600}}
+        info = {**INFO, 'board': 'ASUSTeK ROG STRIX Z790-I GAMING WIFI', 'bios': '3301', 'ram_gb': 32}
+        analysis = coretest.analyze(events, TOPOLOGY)
+        text = coretest.format_support_report(Path('20261208-161421'), state, analysis, info, events,
+                                              [{'time': 1796698449, 'code': '0x0000003b'}])
+        self.assertTrue(text.isascii())
+        self.assertIn(coretest.REPO_URL, text)
+        self.assertIn('P4 (Windows logical processors 8, 9) failed 5 of 201 runs', text)
+        self.assertIn('<-- FAILING', text)
+        self.assertIn('One core at a time', text)
+        self.assertIn('bugcheck 0x0000003b while testing P4', text)
+        self.assertIn('Processor batch number (FPO):', text)
+        self.assertIn('[x] Microcode 0x12B or newer installed (detected 0x133)', text)
+        self.assertIn('[x] Memory at or below', text)
+        self.assertNotIn('undervolt (', text)  # no tuning advice in the Intel report
+
+
 class InterruptionTests(unittest.TestCase):
     def test_bugcheck_wins(self):
         status, detail = coretest.classify_interruption([{'id': 41, 'code': '0'}, {'id': 1001, 'code': '0x0000003b'}])

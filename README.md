@@ -57,6 +57,13 @@ itself after 60 seconds; without it, run `python coretest.py resume`.
 `python coretest.py status` shows progress and `python coretest.py report`
 shows the last report again.
 
+For a warranty claim, `python coretest.py support` writes
+`intel-support-report.txt` (also written at the end of every run). It lists
+your system, the tests that ran, which cores failed and how often, and the
+blue screens Windows recorded, with blanks for your batch (FPO) and serial
+(ATPO) numbers. It is plain text, ready to paste into Intel's support form.
+No Python packages are needed beyond the standard library.
+
 
 ## Test Steps
 
@@ -90,7 +97,8 @@ shows the last report again.
    then disabling it (Advanced > CPU Configuration > Per P-Core Control). It
    also checks for microcode 0x12B or newer, warns against undervolting while
    errors continue, and points to RAM, ring or power settings when the errors
-   are spread across cores.
+   are spread across cores. A separate `intel-support-report.txt` holds the
+   facts only, without tuning advice, for an Intel support request.
 10. After a BIOS change, re-test and compare:
     `python coretest.py run --parallel-minutes 0 --rounds 200 --pcores-only`,
     then `python coretest.py report --compare <earlier session>`.

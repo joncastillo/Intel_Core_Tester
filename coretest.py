@@ -13,6 +13,7 @@ Commands:
   python coretest.py resume [--session]   continue the latest unfinished session
   python coretest.py status [--session]   show progress
   python coretest.py report [--session] [--compare OTHER]
+  python coretest.py support [--session]  write intel-support-report.txt for a warranty claim
   python coretest.py autoresume on|off    resume automatically at logon (Startup folder, no admin)
   python coretest.py list                 list sessions
 
@@ -43,11 +44,13 @@ import re
 import statistics
 import subprocess
 import sys
+import textwrap
 import time
 import zlib
 from pathlib import Path
 
-VERSION = '1.0'
+VERSION = '1.1'
+REPO_URL = 'https://github.com/joncastillo/Intel_Core_Tester'
 BASE_DIR = Path(os.environ.get('LOCALAPPDATA', Path.home())) / 'cpu-coretest'
 SESSIONS_DIR = BASE_DIR / 'sessions'
 STARTUP_FILE = (Path(os.environ.get('APPDATA', Path.home())) / 'Microsoft' / 'Windows' / 'Start Menu' /
@@ -173,11 +176,12 @@ def system_info() -> dict:
     info = powershell_json(
         "$c=Get-CimInstance Win32_Processor|Select-Object -First 1;$b=Get-CimInstance Win32_BIOS;"
         "$m=Get-CimInstance Win32_BaseBoard;$r=@(Get-CimInstance Win32_PhysicalMemory);"
+        "$o=Get-CimInstance Win32_OperatingSystem;"
         "$k=@(Get-WinEvent -FilterHashtable @{LogName='System';ProviderName='Microsoft-Windows-WER-SystemErrorReporting';"
         "Id=1001;StartTime=(Get-Date).AddDays(-14)} -ErrorAction SilentlyContinue).Count;"
         "[pscustomobject]@{cpu=$c.Name.Trim();board=($m.Manufacturer+' '+$m.Product);bios=$b.SMBIOSBIOSVersion;"
         "ram_mts=@($r|ForEach-Object{$_.ConfiguredClockSpeed});ram_gb=[int](($r|Measure-Object Capacity -Sum).Sum/1GB);"
-        "bugchecks_14d=$k}|ConvertTo-Json -Compress") or {}
+        "os=($o.Caption+' build '+$o.BuildNumber);bugchecks_14d=$k}|ConvertTo-Json -Compress") or {}
     info['microcode'] = microcode_revision()
     info['python'] = sys.version.split()[0]
     return info
@@ -190,10 +194,23 @@ def bugchecks_since(epoch: float) -> list[dict]:
         "$e=@(Get-WinEvent -FilterHashtable @{LogName='System';StartTime=$s} -ErrorAction SilentlyContinue|"
         "Where-Object{($_.ProviderName -eq 'Microsoft-Windows-WER-SystemErrorReporting' -and $_.Id -eq 1001) -or "
         "($_.ProviderName -eq 'Microsoft-Windows-Kernel-Power' -and $_.Id -eq 41)});"
-        "@($e|ForEach-Object{$x=[xml]$_.ToXml();$d=@{};foreach($n in $x.Event.EventData.Data){$d[$n.Name]=$n.'#text'};"
+        "ConvertTo-Json -Compress -InputObject @($e|ForEach-Object{$x=[xml]$_.ToXml();$d=@{};"
+        "foreach($n in $x.Event.EventData.Data){$d[$n.Name]=$n.'#text'};"
         "[pscustomobject]@{time=([DateTimeOffset]$_.TimeCreated).ToUnixTimeSeconds();id=$_.Id;"
         "code=$(if($_.Id -eq 1001){if($_.Message -match 'bugcheck was: (0x[0-9a-fA-F]+)'){$Matches[1]}}else{$d['BugcheckCode']});"
-        "power_button=$(if($_.Id -eq 41){$d['PowerButtonTimestamp']})}})|ConvertTo-Json -Compress -AsArray")
+        "power_button=$(if($_.Id -eq 41){$d['PowerButtonTimestamp']})}})")
+    result = powershell_json(script)
+    return result if isinstance(result, list) else []
+
+
+def recent_bugchecks(since: float) -> list[dict]:
+    """Blue screens Windows recorded since the given time: [{'time': epoch, 'code': '0x...'}]."""
+    script = (
+        f"$s=[DateTimeOffset]::FromUnixTimeSeconds({int(since)}).LocalDateTime;"
+        "ConvertTo-Json -Compress -InputObject @(Get-WinEvent -FilterHashtable @{LogName='System';"
+        "ProviderName='Microsoft-Windows-WER-SystemErrorReporting';Id=1001;StartTime=$s} -ErrorAction SilentlyContinue|"
+        "ForEach-Object{[pscustomobject]@{time=([DateTimeOffset]$_.TimeCreated).ToUnixTimeSeconds();"
+        "code=$(if($_.Message -match 'bugcheck was: (0x[0-9a-fA-F]+)'){$Matches[1]})}})")
     result = powershell_json(script)
     return result if isinstance(result, list) else []
 
@@ -680,6 +697,155 @@ def format_report(session_dir: Path, state: dict, analysis: dict, info: dict, co
     return '\n'.join(lines)
 
 
+def _stamp(epoch: float | None) -> str:
+    return time.strftime('%Y-%m-%d %H:%M', time.localtime(epoch)) if epoch else '?'
+
+
+def _para(text: str, indent: str = '') -> list[str]:
+    return textwrap.wrap(text, 78, initial_indent=indent, subsequent_indent=indent) or ['']
+
+
+def format_support_report(session_dir: Path, state: dict, analysis: dict, info: dict, events: list[dict],
+                          bugchecks: list[dict]) -> str:
+    """A plain-text summary for an Intel support / warranty request: facts and test results, no tuning advice."""
+    per, par = analysis['phases']['percore'], analysis['phases']['parallel']
+    config = state['config']
+    results = [e for e in events if e.get('ev') == 'result']
+    times = [e['t'] for e in events if e.get('t')]
+    start, end = state.get('created'), max(times) if times else None
+    microcode = info.get('microcode')
+    mc = f'{microcode:#x}' if isinstance(microcode, int) else 'unknown'
+    ram = [m for m in info.get('ram_mts') or [] if m]
+    flagged = per['flagged']
+    tested = [n for n, r in per['rows'].items() if r['runs']]
+
+    out = ['PROCESSOR FAILURE REPORT FOR INTEL SUPPORT', '=' * 42, '']
+    out += _para(f'Generated {_stamp(time.time())} by Intel_Core_Tester {VERSION} ({REPO_URL}), an open-source '
+                 'per-core stability tester. Not affiliated with Intel. Session ' + session_dir.name + '.')
+    out += ['', 'SUMMARY', '-------']
+    if flagged:
+        names = ', '.join(flagged)
+        count = 'one core' if len(flagged) == 1 else 'two cores'
+        out += _para(f"The processor fails repeatably on {count} ({names}) when it runs a "
+                     'single-threaded load at full boost clock. The other cores pass the same test with the same '
+                     'settings. This matches the 13th/14th Gen "Vmin Shift Instability" degradation described by '
+                     'Intel.' if len(flagged) <= 2 else
+                     f'The processor fails on {len(flagged)} cores ({names}) under single-core load.')
+    elif per['errors'] + par['errors']:
+        out += _para(f"The processor produced {per['errors'] + par['errors']} errors, but no single core stands out "
+                     'statistically.')
+    else:
+        out += _para('This test found no errors. The report is included for reference only.')
+
+    out += ['', 'CUSTOMER DETAILS (fill in)', '--------------------------',
+            'Name:', 'Country:', 'Processor batch number (FPO):', 'Processor serial number (ATPO):',
+            'Purchase date and seller:', 'Bought as (boxed / tray / in a prebuilt system):']
+    out += _para('The FPO and ATPO numbers are on the box label; the FPO batch number is also printed on the '
+                 "processor's heat spreader.")
+
+    out += ['', 'SYSTEM', '------',
+            f"Processor:    {info.get('cpu', '?')}",
+            f"Motherboard:  {info.get('board', '?')}",
+            f"BIOS:         {info.get('bios', '?')}",
+            f"Microcode:    {mc}" + (' (includes Intel 0x12B voltage fix)' if isinstance(microcode, int)
+                                     and microcode >= 0x12B else ''),
+            f"Memory:       {info.get('ram_gb', '?')} GB at {max(ram) if ram else '?'} MT/s",
+            f"OS:           {info.get('os', '?')}",
+            f"Blue screens: {info.get('bugchecks_14d', '?')} in the 14 days before testing"]
+
+    out += ['', 'TESTS PERFORMED', '---------------',
+            f'Test period: {_stamp(start)} to {_stamp(end)}.']
+    if config['workload'] == 'builtin':
+        work = ('a built-in deterministic workload (SHA-256 hashing, zlib and LZMA compression with round-trip '
+                'checks, large-integer modular arithmetic, floating point sums and 64-bit integer mixing). Every '
+                'run must produce exactly the same SHA-256 result on a healthy core.')
+    else:
+        work = (f"the command `{config['cmd']}`. Every run must finish and produce the same output on a healthy "
+                'core.')
+    out += _para(f'Workload: {work} Each run is a separate process. A run counts as an error if it crashes, '
+                 f"hangs for more than {config['timeout']:.0f} s, gives a different result, or the PC blue-screens "
+                 'during it.')
+    p_runs = par['runs']
+    out += ['']
+    out += _para(f"1. All cores at once: one copy per logical processor, each locked to its own processor, for "
+                 f"{state['parallel'].get('done_seconds', 0) / 60:.0f} minutes. {p_runs} runs, {par['errors']} "
+                 'errors.' if p_runs else '1. All cores at once: not run in this session.')
+    rounds = max([e.get('round', 0) for e in results if e['phase'] == 'percore'] or [0])
+    out += _para(f"2. One core at a time: the workload locked to a single physical core (both threads of a "
+                 f"P-core, or one E-core), moving through {len(tested)} cores in turn, {rounds} rounds. "
+                 f"{per['runs']} runs, {per['errors']} errors." if per['runs'] else
+                 '2. One core at a time: not run in this session.')
+
+    out += ['', 'RESULTS: ONE CORE AT A TIME', '---------------------------']
+    if per['runs']:
+        out.append(f"{'core':<6}{'runs':>6}{'errors':>8}{'rate':>8}  error types")
+        for name in tested:
+            r = per['rows'][name]
+            kinds = ', '.join(f'{r[s]} {s}' for s in ERROR_STATUSES if r[s]) or '-'
+            mark = '  <-- FAILING' if name in flagged else ''
+            out.append(f"{name:<6}{r['runs']:>6}{r['errors']:>8}{r['errors'] / r['runs'] * 100:>7.1f}%  {kinds}{mark}")
+        for name in flagged:
+            r = per['rows'][name]
+            core = next(c for c in state['topology'] if c['name'] == name)
+            same = [n for n in tested if n not in flagged and per['rows'][n]['kind'] == r['kind']]
+            o_runs = sum(per['rows'][n]['runs'] for n in same)
+            o_err = sum(per['rows'][n]['errors'] for n in same)
+            out += ['']
+            out += _para(f"{name} (Windows logical processors {', '.join(map(str, core['lps']))}) failed "
+                         f"{r['errors']} of {r['runs']} runs ({r['errors'] / r['runs'] * 100:.1f}%). The other "
+                         f"{len(same)} {r['kind']}-cores failed {o_err} of {o_runs} runs together. The chance of a "
+                         f"healthy core failing this often by luck is p = {r['p_value']:.1e}.")
+            for detail in list(dict.fromkeys(r['details']))[:3]:
+                if detail:
+                    out += _para(f'- {detail}', '  ')
+    else:
+        out.append('(not run)')
+    if par['runs']:
+        out += ['', 'RESULTS: ALL CORES AT ONCE', '--------------------------']
+        out += _para(f"{par['runs']} runs, {par['errors']} errors"
+                     + (f", {par['unattributed_bsod']} blue screen(s) while every core was busy"
+                        if par['unattributed_bsod'] else '') + '.')
+
+    out += ['', 'BLUE SCREENS', '------------']
+    during = [e for e in results if e['status'] in ('bsod', 'bsod-unattributed')]
+    for e in during:
+        out.append(f"During the test, {_stamp(e.get('t'))}: {e.get('detail', '')} while testing {e['target']}"
+                   if e['status'] == 'bsod' else
+                   f"During the test, {_stamp(e.get('t'))}: {e.get('detail', '')} (all cores busy)")
+    if bugchecks:
+        out.append('Recorded by Windows (30 days before the test until now):')
+        for b in sorted(bugchecks, key=lambda b: b.get('time') or 0):
+            out.append(f"  {_stamp(b.get('time'))}  bugcheck {b.get('code') or '?'}")
+    if not during and not bugchecks:
+        out.append('None recorded.')
+
+    out += ['', 'TROUBLESHOOTING DONE', '--------------------']
+    if isinstance(microcode, int):
+        out.append(f"[{'x' if microcode >= 0x12B else ' '}] Microcode 0x12B or newer installed (detected {mc})")
+    if ram:
+        out.append(f"[{'x' if max(ram) <= 5600 else ' '}] Memory at or below Intel's 5600 MT/s spec, XMP off "
+                   f"(detected {max(ram)} MT/s)")
+    out += ['[ ] BIOS updated to the latest version', '[ ] Intel Default Settings power profile in the BIOS',
+            '[ ] No CPU overclock or undervolt', '[ ] Other:']
+
+    out += ['', 'NOTES', '-----']
+    out += _para('Full per-run logs (start time, core, result, duration and error output for every run) are kept '
+                 f'in the session folder and can be provided on request. Tool and method: {REPO_URL}')
+    return '\n'.join(out)
+
+
+def write_support_report(session_dir: Path, lookup=recent_bugchecks) -> tuple[str, Path]:
+    state = load_state(session_dir)
+    events = all_run_events(session_dir)
+    analysis = analyze(events, state['topology'])
+    info = state.get('system', {})
+    since = (state.get('created') or time.time()) - 30 * 86400
+    text = format_support_report(session_dir, state, analysis, info, events, lookup(since))
+    path = session_dir / 'intel-support-report.txt'
+    path.write_text(text.encode('ascii', 'replace').decode('ascii') + '\n', encoding='ascii')
+    return text, path
+
+
 def write_report(session_dir: Path, compare_dir: Path | None = None) -> str:
     state = load_state(session_dir)
     analysis = analyze(all_run_events(session_dir), state['topology'])
@@ -690,7 +856,8 @@ def write_report(session_dir: Path, compare_dir: Path | None = None) -> str:
     atomic_write_json(paths['report_json'], {'analysis': analysis, 'system': state.get('system', {}),
                                              'recommendations': recommendations(analysis, state.get('system', {}),
                                                                                 state['topology'])})
-    return text + f'\n\nSaved: {paths["report"]}'
+    _, support = write_support_report(session_dir)
+    return text + f'\n\nSaved: {paths["report"]}\nFor Intel support: {support}'
 
 
 # --------------------------------------------------------------------------- commands
@@ -763,6 +930,12 @@ def cmd_report(args) -> None:
     print(write_report(session_dir, compare_dir))
 
 
+def cmd_support(args) -> None:
+    text, path = write_support_report(pick_session(args.session))
+    print(text)
+    print(f'\nSaved: {path}')
+
+
 def cmd_list(args) -> None:
     for s in all_sessions():
         state = load_state(s)
@@ -809,7 +982,7 @@ def main(argv=None) -> None:
     resume.add_argument('--session')
     resume.add_argument('--delay', type=int, default=0, help='wait this many seconds first')
     resume.set_defaults(func=cmd_resume)
-    for name, func in (('status', cmd_status), ('report', cmd_report)):
+    for name, func in (('status', cmd_status), ('report', cmd_report), ('support', cmd_support)):
         p = sub.add_parser(name)
         p.add_argument('--session')
         if name == 'report':
@@ -830,7 +1003,7 @@ def main(argv=None) -> None:
     builtin.add_argument('--scale', type=int, default=1)
     builtin.set_defaults(func=lambda a: print(builtin_workload(a.seed, a.scale)))
     args = parser.parse_args(argv)
-    if sys.platform != 'win32' and args.command not in ('_builtin', 'report', 'list', 'status'):
+    if sys.platform != 'win32' and args.command not in ('_builtin', 'report', 'support', 'list', 'status'):
         raise SystemExit('Windows only.')
     args.func(args)
 
