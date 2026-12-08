@@ -1,27 +1,29 @@
 # Intel_Core_Tester
 
-A small Windows tool for finding a failing core on a 13th or 14th Gen Intel
-desktop CPU. It runs the same calculation on each core in turn, many times
-over, and notes which cores crash, freeze or give a wrong answer.
+A per-core stability tester for 13th and 14th Gen Intel Core desktop
+processors. It runs a fixed workload on each core in turn and records any
+crash, hang or incorrect result against the core that produced it.
 
-It's meant for two things: finding a BIOS setting that makes the PC stable
-again (usually slowing down or turning off the bad core), and having something
-solid to show Intel when claiming a warranty replacement.
+The tool serves two purposes: identifying BIOS settings that restore
+stability, typically by lowering the ratio of a failing core or disabling it,
+and producing documented evidence for an Intel warranty claim.
 
-Some of these chips wear out, mostly the i7 and i9 K models. Intel says a part
-of each core ages too fast at high voltage and heat, so over time the core
-needs more voltage than it gets and starts making mistakes. Microcode updates
-0x125, 0x129 and 0x12B stop it getting worse but can't undo the damage. Intel
-added two years to the warranty, and there have been several class action
-lawsuits (see Articles below).
+Affected processors, mainly the i7 and i9 K-series, can degrade over time.
+Intel attributes this to a clock circuit in each core that ages faster under
+elevated voltage and temperature, which raises the voltage the core needs to
+operate reliably. Microcode updates 0x125, 0x129 and 0x12B prevent further
+degradation but do not reverse existing damage. Intel has extended the
+warranty on these processors by two years, and several class action lawsuits
+have been filed (see Articles).
 
-A worn chip can pass a normal stress test, because with every core busy they
-all run slower. The trouble shows up when one core runs alone at full boost. On
-the i9-14900K this was written on, 15,000 all-core compiles went through
-without an error, but one core at a time turned up a core failing about one
-run in nine.
+Degraded processors often pass all-core stress tests, because the cores run
+at lower clocks when all of them are loaded. Faults appear when a single core
+boosts to its maximum frequency. On the i9-14900K used during development,
+15,000 all-core compile runs completed without error, while single-core
+testing found one core failing roughly one run in nine.
 
-Requires Windows 10 or 11 and Python 3.9 or newer. Nothing else to install.
+Requirements: Windows 10 or 11 and Python 3.9 or later. No additional
+packages are needed.
 
 
 ## Affected Processors
@@ -39,60 +41,62 @@ Laptop chips and the other Core i5 models are not on Intel's list.
 
 ## Usage
 
-Save any open work first, since a faulty CPU can blue-screen. Then run:
-
 ```
 python coretest.py
 ```
 
-With the defaults it takes roughly an hour. If the PC crashes, log back in and
-it picks up where it left off after a minute. Running the command again also
-continues an unfinished test.
+Save open work and close other applications before starting; an unstable
+processor may crash the system. A run with the default settings takes about
+one hour. After a crash, the test resumes automatically about a minute after
+logon. Running the command again also resumes an unfinished test.
 
-When it's done there are two files, in the folder it prints:
+Results are written to the session folder shown at the end of the run:
 
-- `report.txt` says what it found and what to change in the BIOS.
-- `intel-support-report.txt` is for a warranty claim. Fill in the batch (FPO)
-  and serial (ATPO) numbers from the box and paste it into Intel's support
-  form.
+- `report.txt`: findings and recommended BIOS changes.
+- `intel-support-report.txt`: a summary for an Intel warranty claim. Add the
+  batch (FPO) and serial (ATPO) numbers from the processor box before
+  submitting it.
 
-After changing something in the BIOS, run it again and the report will compare
-against the last run.
+Running the test again after a BIOS change produces a report that compares
+each core with the previous run.
 
 Options:
 
-- `--pcores-only` skips the E-cores in the one-core part, which is much quicker
-- `--rounds N` sets the rounds of one core at a time (default 50)
-- `--parallel-minutes N` sets the minutes of all cores at once (default 10, 0
-  skips it)
-- `--new` starts over instead of continuing an unfinished test
+- `--pcores-only`: test only the P-cores in the single-core phase
+  (considerably faster)
+- `--rounds N`: number of single-core rounds (default 50)
+- `--parallel-minutes N`: length of the all-core phase in minutes (default 10;
+  0 skips it)
+- `--new`: start a new test instead of resuming an unfinished one
 
 
 ## Test Steps
 
-1. Records the CPU, board, BIOS, memory speed and recent blue screens, and
-   checks how fast the BIOS lets each core run.
-2. Runs the job on all cores at once for 10 minutes.
-3. Runs it on one core at a time, 50 rounds over every core. A core on its
-   own boosts higher than when they're all busy, and that's usually where a
-   worn core fails.
-4. Every run should give the same result. A run fails if it crashes, hangs,
-   or comes back with a different result.
-5. If the PC blue-screens, log back in and it carries on. The crash counts
-   against the core it was testing. A core that causes two blue screens gets
-   skipped, and three in total stops the test.
-6. A core is only flagged if it fails a lot more than the others.
-7. Writes `report.txt` (what it found and what to change in the BIOS) and
-   `intel-support-report.txt` (for a warranty claim).
-8. Run it again after changing the BIOS and the report compares against the
-   last run.
+1. Records the processor, motherboard, BIOS version, memory speed and recent
+   blue screens, and measures the highest clock each core reaches on its own
+   to detect any frequency limit set in the BIOS.
+2. Runs the workload on all cores at once for 10 minutes.
+3. Runs the workload on one core at a time, 50 rounds across all cores. A
+   core running alone boosts higher than under an all-core load, which is
+   where degraded cores typically fail.
+4. Checks every result. The workload produces identical output on every
+   healthy core, so a run fails if it crashes, hangs, or produces different
+   output.
+5. Recovers from system crashes. After a blue screen, the test resumes at the
+   next logon and attributes the crash to the core under test. A core is
+   skipped after two blue screens, and the test stops after three.
+6. Flags a core only when its failure rate is clearly higher than that of the
+   other cores, so an isolated error does not implicate a healthy core.
+7. Writes `report.txt` and `intel-support-report.txt`.
+8. On later runs, compares each core with the previous result, showing how
+   failures and clock speeds changed after a BIOS adjustment.
 
-To test with a program known to crash instead, use
-`--workload cmd --cmd "<command>"` (see `python coretest.py run --help`). The
-unit tests run with `python -m unittest test_coretest`.
+To test with a specific program instead of the built-in workload, use
+`--workload cmd --cmd "<command>"` (see `python coretest.py run --help`).
+Unit tests: `python -m unittest test_coretest`.
 
-This isn't affiliated with Intel. A clean run means this test found nothing,
-not that the CPU is fine.
+This project is not affiliated with Intel. A clean result means this workload
+found no fault; it does not guarantee that the processor is healthy.
 
 
 ## Articles
