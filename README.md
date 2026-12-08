@@ -1,8 +1,8 @@
 # Intel_Core_Tester
 
 A small Windows tool for finding a failing core on a 13th or 14th Gen Intel
-desktop CPU. It runs the same job over and over on one core at a time and keeps
-count of which cores crash, hang or get the wrong result.
+desktop CPU. It runs the same calculation on each core in turn, many times
+over, and notes which cores crash, freeze or give a wrong answer.
 
 It's meant for two things: finding a BIOS setting that makes the PC stable
 again (usually slowing down or turning off the bad core), and having something
