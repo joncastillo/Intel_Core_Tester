@@ -118,6 +118,42 @@ class SupportReportTests(unittest.TestCase):
         self.assertNotIn('undervolt (', text)  # no tuning advice in the Intel report
 
 
+class CommandLineTests(unittest.TestCase):
+    def test_no_arguments_means_run_with_autoresume(self):
+        seen = {}
+        original = coretest.cmd_run
+        coretest.cmd_run = lambda args: seen.update(vars(args))
+        try:
+            coretest.main([])
+            self.assertTrue(seen['autoresume'])
+            self.assertEqual((seen['rounds'], seen['parallel_minutes'], seen['workload']), (50, 10, 'builtin'))
+            seen.clear()
+            coretest.main(['--rounds', '100', '--pcores-only', '--no-autoresume'])
+            self.assertEqual((seen['rounds'], seen['pcores_only'], seen['autoresume']), (100, True, False))
+        finally:
+            coretest.cmd_run = original
+
+    def test_previous_session_with_the_same_job_is_found(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            original = coretest.SESSIONS_DIR
+            coretest.SESSIONS_DIR = Path(tmp)
+            try:
+                def make(name, phase, workload='builtin'):
+                    d = Path(tmp) / name
+                    d.mkdir()
+                    coretest.save_state(d, {'phase': phase, 'config': {'workload': workload, 'cmd': None, 'scale': 8}})
+                    return d
+                make('20261208-100000', 'done')
+                older = make('20261208-110000', 'done')
+                make('20261208-115000', 'done', workload='cmd')
+                make('20261208-116000', 'percore')
+                current = make('20261208-120000', 'percore')
+                self.assertEqual(coretest.previous_session(current), older)
+                self.assertIsNone(coretest.previous_session(Path(tmp) / '20261208-100000'))
+            finally:
+                coretest.SESSIONS_DIR = original
+
+
 class InterruptionTests(unittest.TestCase):
     def test_bugcheck_wins(self):
         status, detail = coretest.classify_interruption([{'id': 41, 'code': '0'}, {'id': 1001, 'code': '0x0000003b'}])

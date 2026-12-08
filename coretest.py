@@ -8,8 +8,12 @@ Every run is appended to a JSON-lines log and fsync'd, and the session state is 
 atomically after each step. After a blue screen, `resume` finds the run that was in progress,
 asks the Windows event log whether a bugcheck happened, attributes it to that core, and continues.
 
-Commands:
-  python coretest.py run [options]        start a new session (parallel, then per-core)
+Usage:
+  python coretest.py                      run the test, or continue an unfinished one; that is all
+                                          most people need (it resumes by itself after a crash and
+                                          compares with your previous test automatically)
+Other commands:
+  python coretest.py run [options]        the same, with options (see run --help)
   python coretest.py resume [--session]   continue the latest unfinished session
   python coretest.py status [--session]   show progress
   python coretest.py report [--session] [--compare OTHER]
@@ -623,8 +627,8 @@ def recommendations(analysis: dict, info: dict, topology: list[dict]) -> list[st
             step3 = f'If they still continue, disable P-core {i} in the BIOS (often called Per P-Core Control).'
         advice.append(
             f"{name} (Windows logical CPUs {','.join(map(str, core['lps']))}) is faulty: {r['errors']} errors in "
-            f"{r['runs']} single-core runs (p={r['p_value']:.1e}). Fix in order, re-testing after each step with "
-            f"`coretest.py run --pcores-only --parallel-minutes 0`:\n"
+            f"{r['runs']} single-core runs (p={r['p_value']:.1e}). Fix in order, and after each step run the "
+            f"same test again (the next report compares itself with this one):\n"
             f"     1. {step1}\n"
             f"     2. If errors continue, lower it to {cap2}.\n"
             f"     3. {step3}\n"
@@ -862,11 +866,28 @@ def write_support_report(session_dir: Path, lookup=recent_bugchecks) -> tuple[st
     return text, path
 
 
+def previous_session(session_dir: Path) -> Path | None:
+    """The latest finished session before this one that ran the same job, for an automatic before/after."""
+    def job(state: dict) -> tuple:
+        c = state['config']
+        return c['workload'], c.get('cmd'), c.get('scale')
+    current = job(load_state(session_dir))
+    earlier = [s for s in all_sessions() if s.name < session_dir.name]
+    for s in reversed(earlier):
+        state = load_state(s)
+        if state['phase'] == 'done' and job(state) == current:
+            return s
+    return None
+
+
 def write_report(session_dir: Path, compare_dir: Path | None = None) -> str:
     state = load_state(session_dir)
     analysis = analyze(all_run_events(session_dir), state['topology'])
+    compare_dir = compare_dir or previous_session(session_dir)
     compare = analyze(all_run_events(compare_dir), load_state(compare_dir)['topology']) if compare_dir else None
     text = format_report(session_dir, state, analysis, state.get('system', {}), compare)
+    if compare_dir:
+        text = text.replace('\n', f'\nCompared with the previous test, session {compare_dir.name}\n', 1)
     paths = session_paths(session_dir)
     paths['report'].write_text(text + '\n', encoding='utf-8')
     atomic_write_json(paths['report_json'], {'analysis': analysis, 'system': state.get('system', {}),
@@ -898,8 +919,9 @@ def cmd_run(args) -> None:
         raise SystemExit('--workload cmd needs --cmd')
     unfinished = [s for s in all_sessions() if load_state(s)['phase'] != 'done']
     if unfinished and not args.new:
-        raise SystemExit(f'Session {unfinished[-1].name} is unfinished. Continue it with `coretest.py resume`, '
-                         'or pass --new to start another.')
+        print(f'Continuing the unfinished test {unfinished[-1].name} (add --new to start a fresh one instead).')
+        drive(unfinished[-1])
+        return
     config = {'workload': args.workload, 'cmd': args.cmd, 'cwd': str(Path(args.cwd).resolve()) if args.cwd else None,
               'out': args.out, 'expect': args.expect, 'timeout': args.timeout, 'scale': args.scale,
               'pcores_only': args.pcores_only}
@@ -994,9 +1016,12 @@ def cmd_autoresume(args) -> None:
 
 
 def main(argv=None) -> None:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv or (argv[0].startswith('-') and argv[0] not in ('-h', '--help')):
+        argv.insert(0, 'run')  # `python coretest.py [options]` runs the test, or continues an unfinished one
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest='command', required=True)
-    run = sub.add_parser('run', help='start a new session')
+    run = sub.add_parser('run', help='run the test (the default when no command is given)')
     run.add_argument('--parallel-minutes', type=float, default=10, help='phase 1 length (0 skips it)')
     run.add_argument('--rounds', type=int, default=50, help='phase 2 rounds per core (0 skips it)')
     run.add_argument('--pcores-only', action='store_true', help='phase 2 tests P-cores only')
@@ -1007,8 +1032,10 @@ def main(argv=None) -> None:
     run.add_argument('--expect', help='known-good result hash prefix (otherwise the majority result is used)')
     run.add_argument('--timeout', type=float, default=120, help='seconds before a run counts as hung')
     run.add_argument('--scale', type=int, default=8, help='builtin workload size (8 is about 1 s on a fast core)')
-    run.add_argument('--autoresume', action='store_true', help='also resume automatically at logon after a crash')
-    run.add_argument('--new', action='store_true', help='start even if another session is unfinished')
+    run.add_argument('--no-autoresume', dest='autoresume', action='store_false',
+                     help='do not continue automatically at logon after a crash')
+    run.add_argument('--autoresume', dest='autoresume_legacy', action='store_true', help=argparse.SUPPRESS)
+    run.add_argument('--new', action='store_true', help='start a fresh test even if one is unfinished')
     run.set_defaults(func=cmd_run)
     resume = sub.add_parser('resume', help='continue the latest unfinished session')
     resume.add_argument('--session')

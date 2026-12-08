@@ -44,39 +44,43 @@ Save your work and close heavy programs first; a faulty CPU can blue-screen.
 Then, from the repository folder:
 
 ```
-python coretest.py run --autoresume
+python coretest.py
 ```
 
-That runs the full test in order:
+That is all. It runs, in order:
 
-1. Parallel phase: all cores busy at once for 10 minutes.
-2. Single-core phase: one core at a time, 50 rounds over every core.
+1. All cores busy at once for 10 minutes.
+2. One core at a time, 50 rounds over every core.
 3. The report, with any faulty core flagged and what to do about it.
 
-The two phases can also be run separately, parallel first:
+If the PC crashes, just log back in: the test continues by itself after 60
+seconds. Running `python coretest.py` again also continues an unfinished test.
 
-```
-python coretest.py run --parallel-minutes 15 --rounds 0
-python coretest.py run --parallel-minutes 0 --rounds 200 --pcores-only
-```
+At the end it saves two files and prints where they are:
 
-If the PC crashes, log back in. With `--autoresume` the test continues by
-itself after 60 seconds; without it, run `python coretest.py resume`.
-`python coretest.py status` shows progress and `python coretest.py report`
-shows the last report again.
+- `report.txt`: results per core and what to change in the BIOS.
+- `intel-support-report.txt`: the evidence for a warranty claim. It lists
+  your system, the tests that ran, which cores failed and how often, and the
+  blue screens Windows recorded, with blanks for your batch (FPO) and serial
+  (ATPO) numbers. It is plain text, ready to paste into Intel's support form.
 
-For a warranty claim, `python coretest.py support` writes
-`intel-support-report.txt` (also written at the end of every run). It lists
-your system, the tests that ran, which cores failed and how often, and the
-blue screens Windows recorded, with blanks for your batch (FPO) and serial
-(ATPO) numbers. It is plain text, ready to paste into Intel's support form.
+After changing a BIOS setting, run `python coretest.py` again. The new report
+compares itself with your previous test automatically.
+
 No Python packages are needed beyond the standard library.
+
+Options, if you need them:
+
+- `--pcores-only`: test only the P-cores in the one-core phase (faster).
+- `--rounds N`: rounds of the one-core phase (default 50).
+- `--parallel-minutes N`: length of the all-core phase (default 10, 0 skips it).
+- `--new`: start a fresh test instead of continuing an unfinished one.
 
 
 ## Test Steps
 
-1. `python coretest.py run` runs the job once first. If it cannot run (for
-   example a typo in `--cmd`), it stops there and records nothing.
+1. It runs the job once first. If it cannot run, it stops there and records
+   nothing.
 2. It reads the CPU layout from Windows, splits it into P-cores and E-cores,
    and records the CPU, board, BIOS, microcode, RAM speed and recent blue
    screens. Everything goes into a session folder under
@@ -90,8 +94,9 @@ No Python packages are needed beyond the standard library.
    the result: ok, crash, or timeout (120 s, `--timeout`), with the run time.
 6. The job always gives the same answer on a healthy core, so the most common
    answer is taken as correct and any other answer is marked wrong.
-7. If the PC crashes, log back in and run `python coretest.py resume` (or let
-   `--autoresume` do it 60 seconds after logon). The unfinished run is checked
+7. Before testing, it adds a small file to your Startup folder so that after a
+   crash the test continues 60 seconds after you log in (Ctrl+C cancels). The
+   file removes itself when the test finishes. The unfinished run is checked
    against the Windows event log: a blue screen in the one-core phase counts
    against that core, a power-off does not count. A core that causes two blue
    screens is skipped, and the session stops after three.
@@ -99,8 +104,7 @@ No Python packages are needed beyond the standard library.
    test puts the chance of that many errors below 1% at the rest of the chip's
    error rate. Each core's speed is also compared with others of its type, so
    a core capped in the BIOS shows up as slower.
-9. The report is printed and saved in the session folder
-   (`python coretest.py report` shows it again). For one faulty P-core it
+9. The report is printed and saved in the session folder. For one faulty P-core it
    suggests capping that core about 5 ratio steps lower (55 on an i9-14900K),
    then 2 more, then disabling it. On ASUS boards such as the ROG Strix
    Z790-I, it gives the exact settings:
@@ -113,14 +117,12 @@ No Python packages are needed beyond the standard library.
    errors continue, and points to RAM, ring or power settings when the errors
    are spread across cores. A separate `intel-support-report.txt` holds the
    facts only, without tuning advice, for an Intel support request.
-10. After a BIOS change, re-test and compare:
-    `python coretest.py run --parallel-minutes 0 --rounds 200 --pcores-only`,
-    then `python coretest.py report --compare <earlier session>`.
+10. When you run it again after a BIOS change, the report compares each core
+    with your previous test of the same job: its speed (a capped core is
+    slower) and its errors before and after.
 
-To test with your own command instead of the built-in job, use
-`--workload cmd --cmd "gcc -O2 -c file.c -o {out}" --out file.o --cwd <dir>`.
-Use the full path to the program if it is not on PATH; `{out}` is replaced by
-the `--out` file, which is hashed after every run.
+Advanced: to test with a program you know crashes, add
+`--workload cmd --cmd "<full command line>"` (see `python coretest.py run --help`).
 Unit tests: `python -m unittest -v test_coretest`. Not affiliated with Intel;
 a clean result means this job found nothing, not that the CPU is healthy.
 
