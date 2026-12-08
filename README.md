@@ -1,28 +1,27 @@
 # Intel_Core_Tester
 
-Finds failing cores on 13th and 14th Gen Intel Core desktop processors. It runs
-the same job over and over, pinned to one core at a time, and counts crashes,
-hangs and wrong answers per core. Single Python file, Windows 10/11, Python 3.9
-or newer, no extra packages.
+A small Windows tool for finding a failing core on a 13th or 14th Gen Intel
+desktop CPU. It runs the same job over and over on one core at a time and keeps
+count of which cores crash, hang or get the wrong result.
 
-It has two goals:
+It's meant for two things: finding a BIOS setting that makes the PC stable
+again (usually slowing down or turning off the bad core), and having something
+solid to show Intel if you go for a warranty replacement.
 
-1. Find a BIOS workaround that makes the system stable again, such as capping
-   or disabling the failing core, and confirm by re-testing that it worked.
-2. Give you evidence for Intel support if you choose the warranty route: a
-   plain-text report naming the failing core, the tests that ran and the blue
-   screens Windows recorded.
+Some of these chips wear out, mostly the i7 and i9 K models. Intel says a part
+of each core ages too fast at high voltage and heat, so over time the core
+needs more voltage than it gets and starts making mistakes. Microcode updates
+0x125, 0x129 and 0x12B stop it getting worse but can't undo the damage. Intel
+added two years to the warranty, and there have been several class action
+lawsuits (see Articles below).
 
-These chips (mostly i7 and i9 K-series) degrade at high boost voltage: Intel
-traced it to a clock tree circuit in each core that ages under high voltage and
-heat, called it "Vmin Shift Instability", and shipped microcode 0x125, 0x129
-and 0x12B to stop further damage. The updates do not repair a core that has
-already degraded. Intel extended the warranty by two years, and several class
-actions were filed in 2024. A damaged chip often passes all-core stress tests,
-because every core then runs at a lower clock; the errors appear when one core
-boosts to its maximum. On the i9-14900K this was written for, 15,000 all-core
-compiles ran clean while one core at a time found a P-core failing about one
+A worn chip can pass a normal stress test, because with every core busy they
+all run slower. The trouble shows up when one core runs alone at full boost. On
+the i9-14900K this was written on, 15,000 all-core compiles went through
+without an error, but one core at a time turned up a core failing about one
 run in nine.
+
+You need Windows 10 or 11 and Python 3.9 or newer. Nothing else to install.
 
 
 ## Affected Processors
@@ -40,43 +39,33 @@ Laptop chips and the other Core i5 models are not on Intel's list.
 
 ## Usage
 
-Save your work and close heavy programs first; a faulty CPU can blue-screen.
-Then, from the repository folder:
+Save your work first, since a faulty CPU can blue-screen. Then run:
 
 ```
 python coretest.py
 ```
 
-That is all. It runs, in order:
+With the defaults it takes roughly an hour. If the PC crashes, log back in and
+it picks up where it left off after a minute. Running the command again also
+continues an unfinished test.
 
-1. All cores busy at once for 10 minutes.
-2. One core at a time, 50 rounds over every core.
-3. The report, with any faulty core flagged and what to do about it.
+When it's done you get two files, in the folder it prints:
 
-If the PC crashes, just log back in: the test continues by itself after 60
-seconds. Running `python coretest.py` again also continues an unfinished test.
+- `report.txt` says what it found and what to change in the BIOS.
+- `intel-support-report.txt` is for a warranty claim. Fill in the batch (FPO)
+  and serial (ATPO) numbers from the box and paste it into Intel's support
+  form.
 
-At the end it saves two files and prints where they are:
+After changing something in the BIOS, run it again and the report will compare
+against the last run.
 
-- `report.txt`: in plain words, what was found, the speed limits the BIOS is
-  applying, what to do next, and the per-core details.
-- `intel-support-report.txt`: the evidence for a warranty claim. It lists
-  your system, the tests that ran, which cores failed and how often, and the
-  blue screens Windows recorded, with blanks for your batch (FPO) and serial
-  (ATPO) numbers. It is plain text, ready to paste into Intel's support form.
+Options:
 
-After changing a BIOS setting, run `python coretest.py` again. The new report
-compares itself with your previous test automatically.
-
-Nothing else needs installing: the test job is built in (hashing, compression,
-maths, and Python's own compiler on a generated program, which is then run).
-
-Options, if you need them:
-
-- `--pcores-only`: test only the P-cores in the one-core phase (faster).
-- `--rounds N`: rounds of the one-core phase (default 50).
-- `--parallel-minutes N`: length of the all-core phase (default 10, 0 skips it).
-- `--new`: start a fresh test instead of continuing an unfinished one.
+- `--pcores-only` skips the E-cores in the one-core part, which is much quicker
+- `--rounds N` sets the rounds of one core at a time (default 50)
+- `--parallel-minutes N` sets the minutes of all cores at once (default 10, 0
+  skips it)
+- `--new` starts over instead of continuing an unfinished test
 
 
 ## Test Steps
@@ -99,10 +88,12 @@ Options, if you need them:
 9. Run it again after changing the BIOS and the report compares against the
    last run.
 
-Advanced: to test with a program you know crashes, add
-`--workload cmd --cmd "<full command line>"` (see `python coretest.py run --help`).
-Unit tests: `python -m unittest -v test_coretest`. Not affiliated with Intel;
-a clean result means this job found nothing, not that the CPU is healthy.
+To test with a program you know crashes instead, use
+`--workload cmd --cmd "<command>"` (see `python coretest.py run --help`). The
+unit tests run with `python -m unittest test_coretest`.
+
+This isn't affiliated with Intel. A clean run means this test found nothing,
+not that the CPU is fine.
 
 
 ## Articles
