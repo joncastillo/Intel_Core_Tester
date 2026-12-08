@@ -30,10 +30,37 @@ The 24 desktop models Intel covers with the two-year extended warranty:
 Laptop chips and the other Core i5 models are not on Intel's list.
 
 
+## Usage
+
+Save your work and close heavy programs first; a faulty CPU can blue-screen.
+Then, from the repository folder:
+
+```
+python coretest.py run --autoresume
+```
+
+That runs the full test in order:
+
+1. Parallel phase: all cores busy at once for 10 minutes.
+2. Single-core phase: one core at a time, 50 rounds over every core.
+3. The report, with any faulty core flagged and what to do about it.
+
+The two phases can also be run separately, parallel first:
+
+```
+python coretest.py run --parallel-minutes 15 --rounds 0
+python coretest.py run --parallel-minutes 0 --rounds 200 --pcores-only
+```
+
+If the PC crashes, log back in. With `--autoresume` the test continues by
+itself after 60 seconds; without it, run `python coretest.py resume`.
+`python coretest.py status` shows progress and `python coretest.py report`
+shows the last report again.
+
+
 ## Test Steps
 
-1. Run `python coretest.py run`. Save your work first; a faulty CPU can
-   blue-screen. Add `--autoresume` to continue automatically after a crash.
+1. `python coretest.py run` starts a new session.
 2. It reads the CPU layout from Windows, splits it into P-cores and E-cores,
    and records the CPU, board, BIOS, microcode, RAM speed and recent blue
    screens. Everything goes into a session folder under
